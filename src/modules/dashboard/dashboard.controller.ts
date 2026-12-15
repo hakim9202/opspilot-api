@@ -14,7 +14,10 @@ import { AgentsService } from '../agents/agents.service';
 import { IncidentsService } from '../incidents/incidents.service';
 import { LicensingService } from '../licensing/licensing.service';
 import { ClusterPrefillService } from '../incidents/cluster-prefill.service';
-import { AiSuggestionService } from '../incidents/ai-suggestion.service';
+import {
+  AiSuggestionService,
+  sanitizeAskChatImages,
+} from '../incidents/ai-suggestion.service';
 import { groupIncidents, type IncidentGroup } from '../incidents/incident-groups';
 import { inferDeploymentFromPodName } from '../incidents/pod-history';
 import { filterLiveFailureIncidents, filterLiveDockerFailureIncidents } from '../incidents/live-failures';
@@ -72,30 +75,6 @@ export class DashboardController {
       this.incidentsService.list(200),
     ]);
 
-    const agentRows = agents
-      .map((a) => {
-        const statusClass =
-          a.status === 'online' ? 'ok' : a.status === 'revoked' ? 'crit' : 'off';
-        const actions =
-          a.status === 'revoked'
-            ? '<span class="muted">revoked</span>'
-            : `<form method="post" action="/dashboard/agents/${esc(a.id)}/revoke" onsubmit="return confirm('Revoke this agent immediately? Heartbeats and events will be rejected.');">
-                <button type="submit" class="btn danger">Revoke</button>
-              </form>`;
-        return `
-      <tr>
-        <td><a href="/dashboard/agents/${esc(a.id)}"><code>${esc(a.id)}</code></a></td>
-        <td><a href="/dashboard/agents/${esc(a.id)}">${esc(a.hostname)}</a></td>
-        <td>${esc(a.clusterName)}</td>
-        <td>${esc(a.environment)}</td>
-        <td><span class="badge ${statusClass}">${esc(a.status)}</span></td>
-        <td>${a.lastHeartbeatAt ? esc(new Date(a.lastHeartbeatAt).toISOString()) : '—'}</td>
-        <td>${esc(a.version)}</td>
-        <td>${actions}</td>
-      </tr>`;
-      })
-      .join('');
-
     const inventoryAgents = agents.map((a) => ({
       clusterName: a.clusterName,
       status: a.status,
@@ -142,21 +121,44 @@ export class DashboardController {
         ? '/dashboard'
         : `/dashboard?category=${activeCategory}`;
 
+    const onlineAgents = agents.filter((a) => a.status === 'online');
+    const offlineAgents = agents.filter((a) => a.status === 'offline');
+    const onlineHint = onlineAgents.length
+      ? onlineAgents
+          .slice(0, 2)
+          .map((a) => `${a.clusterName} · ${a.hostname}`)
+          .join(', ')
+      : 'No agents heartbeating';
+    const offlineHint = offlineAgents.length
+      ? `${offlineAgents.length} need attention`
+      : 'All registered agents online';
+
     return layout(
-      'Pulse',
-      'Connected agents and live failures · auto-refresh 15s',
+      'Live failures',
+      'Failures from online agents, grouped by resource kind · auto-refresh 15s',
       refreshUrl,
       `
-    <section>
-      <h2>Agents (${agents.length})</h2>
-      ${
-        agents.length
-          ? `<table>
-        <thead><tr><th>ID</th><th>Host</th><th>Cluster</th><th>Env</th><th>Status</th><th>Last heartbeat</th><th>Version</th><th>Actions</th></tr></thead>
-        <tbody>${agentRows}</tbody>
-      </table>`
-          : `<p class="empty">No agents registered yet.</p>`
-      }
+    <section class="metrics" aria-label="Status">
+      <div class="metric ok">
+        <div class="label">Online agents</div>
+        <div class="value">${onlineAgents.length}</div>
+        <div class="hint">${esc(onlineHint)}</div>
+      </div>
+      <div class="metric warn">
+        <div class="label">Offline agents</div>
+        <div class="value">${offlineAgents.length}</div>
+        <div class="hint">${esc(offlineHint)}</div>
+      </div>
+      <div class="metric crit">
+        <div class="label">Open failures</div>
+        <div class="value">${tabCounts.all}</div>
+        <div class="hint">${esc(categoryTabLabel(activeCategory))} view · ${groups.length} shown</div>
+      </div>
+      <div class="metric">
+        <div class="label">Registered agents</div>
+        <div class="value"><a href="/dashboard/agents" style="color:inherit;text-decoration:none">${agents.length}</a></div>
+        <div class="hint"><a href="/dashboard/agents">Manage agents →</a></div>
+      </div>
     </section>
     <section>
       <h2>Incidents (${groups.length} live failures · ${liveIncidents.length} events)</h2>
@@ -166,13 +168,294 @@ export class DashboardController {
         groups.length
           ? `<table>
         <thead><tr>
-          <th>Fix</th><th>Last seen</th><th>Count</th><th>Severity</th><th>Type</th><th>Cause / Why</th><th>Suggested fix</th><th>Resource</th><th>${esc(locationHeader)}</th><th>Cluster</th><th>Evidence</th>
+          <th>Fix</th><th>Last seen</th><th>Count</th><th>Severity</th><th>Type</th><th>Cause / Why</th><th>Suggested fix</th><th>Resource</th><th>${esc(locationHeader)}</th><th>Agent</th><th>Evidence</th>
         </tr></thead>
         <tbody>${incidentRows}</tbody>
       </table>`
           : `<p class="empty">${esc(dashboardEmptyMessage(activeCategory))}</p>`
       }
     </section>`,
+      { nav: 'failures' },
+    );
+  }
+
+  @Get('resources')
+  @Header('Content-Type', 'text/html; charset=utf-8')
+  async resourcesPage(@Query('kind') kindParam?: string) {
+    const kind: ResourceNavKind =
+      kindParam === 'deployment' || kindParam === 'docker' || kindParam === 'pod'
+        ? kindParam
+        : 'pod';
+
+    const agents = await this.agentsService.listAgents();
+    const inventoryAgents = agents.filter((a) => a.status !== 'revoked');
+
+    type PodRow = {
+      agentId: string;
+      hostname: string;
+      clusterName: string;
+      agentStatus: string;
+      namespace: string;
+      name: string;
+      status: string;
+      ready: string;
+      restarts: number;
+      cpu: string;
+      memory: string;
+      age: string;
+    };
+    type ContainerRow = {
+      agentId: string;
+      hostname: string;
+      clusterName: string;
+      agentStatus: string;
+      name: string;
+      service: string;
+      status: string;
+      health: string;
+      restarts: number;
+      image: string;
+      age: string;
+    };
+    type DeployRow = {
+      agentId: string;
+      hostname: string;
+      clusterName: string;
+      agentStatus: string;
+      namespace: string;
+      name: string;
+      pods: number;
+      readyPods: number;
+      statuses: string[];
+    };
+
+    const pods: PodRow[] = [];
+    const containers: ContainerRow[] = [];
+    const deployMap = new Map<string, DeployRow>();
+
+    for (const a of inventoryAgents) {
+      const isDocker = agentMode(a) === 'docker-host';
+      if (!isDocker && Array.isArray(a.podInventory)) {
+        for (const p of a.podInventory as Array<{
+          namespace?: string;
+          name?: string;
+          status?: string;
+          ready?: string;
+          restarts?: number;
+          age?: string;
+          cpu?: string;
+          memory?: string;
+        }>) {
+          const ns = p.namespace || '';
+          const name = p.name || '';
+          if (!name) continue;
+          pods.push({
+            agentId: a.id,
+            hostname: a.hostname,
+            clusterName: a.clusterName,
+            agentStatus: a.status,
+            namespace: ns,
+            name,
+            status: p.status || '—',
+            ready: p.ready || '—',
+            restarts: p.restarts ?? 0,
+            cpu: p.cpu || '—',
+            memory: p.memory || '—',
+            age: p.age || '—',
+          });
+          const deploy = inferDeploymentFromPodName(name);
+          if (deploy) {
+            const key = `${a.id}|${ns}|${deploy}`;
+            const existing = deployMap.get(key);
+            const readyN =
+              typeof p.ready === 'string' && p.ready.includes('/')
+                ? Number(p.ready.split('/')[0]) || 0
+                : /running/i.test(p.status || '')
+                  ? 1
+                  : 0;
+            if (existing) {
+              existing.pods += 1;
+              existing.readyPods += readyN > 0 ? 1 : 0;
+              if (p.status) existing.statuses.push(p.status);
+            } else {
+              deployMap.set(key, {
+                agentId: a.id,
+                hostname: a.hostname,
+                clusterName: a.clusterName,
+                agentStatus: a.status,
+                namespace: ns,
+                name: deploy,
+                pods: 1,
+                readyPods: readyN > 0 ? 1 : 0,
+                statuses: p.status ? [p.status] : [],
+              });
+            }
+          }
+        }
+      }
+      if (isDocker && Array.isArray(a.containerInventory)) {
+        for (const c of a.containerInventory as Array<{
+          name?: string;
+          status?: string;
+          health?: string;
+          restarts?: number;
+          age?: string;
+          image?: string;
+          service?: string;
+        }>) {
+          const name = c.name || '';
+          if (!name) continue;
+          containers.push({
+            agentId: a.id,
+            hostname: a.hostname,
+            clusterName: a.clusterName,
+            agentStatus: a.status,
+            name,
+            service: c.service || '—',
+            status: c.status || '—',
+            health: c.health || '—',
+            restarts: c.restarts ?? 0,
+            image: c.image || '—',
+            age: c.age || '—',
+          });
+        }
+      }
+    }
+
+    const deployments = [...deployMap.values()].sort((x, y) =>
+      `${x.clusterName}:${x.namespace}/${x.name}`.localeCompare(
+        `${y.clusterName}:${y.namespace}/${y.name}`,
+      ),
+    );
+    pods.sort((x, y) =>
+      `${x.clusterName}:${x.namespace}/${x.name}`.localeCompare(
+        `${y.clusterName}:${y.namespace}/${y.name}`,
+      ),
+    );
+    containers.sort((x, y) =>
+      `${x.clusterName}:${x.name}`.localeCompare(`${y.clusterName}:${y.name}`),
+    );
+
+    const kindTabs = (['pod', 'deployment', 'docker'] as ResourceNavKind[])
+      .map((id) => {
+        const count =
+          id === 'pod'
+            ? pods.length
+            : id === 'deployment'
+              ? deployments.length
+              : containers.length;
+        const cls = kind === id ? 'tab active' : 'tab';
+        return `<a class="${cls}" href="/dashboard/resources?kind=${id}">${esc(categoryTabLabel(id === 'pod' ? 'pod' : id === 'deployment' ? 'deployment' : 'docker'))} <span class="tab-count">${count}</span></a>`;
+      })
+      .join('');
+
+    let table = '';
+    let empty = '';
+    let title = 'Pods';
+    let subtitle = 'All pods reported by kubernetes agents (not only failures)';
+
+    if (kind === 'pod') {
+      title = 'Pods';
+      subtitle = 'Full pod inventory from agent heartbeats · all statuses';
+      empty = 'No pods in inventory yet. Online kubernetes agents will populate this on heartbeat.';
+      table = pods.length
+        ? `<table>
+        <thead><tr><th>Agent</th><th>Cluster</th><th>Namespace</th><th>Name</th><th>Status</th><th>Ready</th><th>Restarts</th><th>CPU</th><th>Memory</th><th>Age</th><th></th></tr></thead>
+        <tbody>${pods
+          .map((p) => {
+            const detail = `/dashboard/agents/${esc(p.agentId)}/pods/${encodeURIComponent(p.namespace)}/${encodeURIComponent(p.name)}`;
+            const term = `/dashboard/agents/${esc(p.agentId)}/terminal?mode=pod&namespace=${encodeURIComponent(p.namespace)}&name=${encodeURIComponent(p.name)}`;
+            return `<tr>
+              <td><a class="agent-label-link" href="/dashboard/agents/${esc(p.agentId)}"><span class="agent-label" title="${esc(p.clusterName)}">${esc(p.hostname)}</span></a></td>
+              <td>${esc(p.clusterName)}</td>
+              <td>${esc(p.namespace || '—')}</td>
+              <td><a href="${detail}"><code>${esc(p.name)}</code></a></td>
+              <td><span class="badge ${podStatusClass(p.status)}">${esc(p.status)}</span></td>
+              <td>${esc(p.ready)}</td>
+              <td>${esc(p.restarts)}</td>
+              <td>${esc(p.cpu)}</td>
+              <td>${esc(p.memory)}</td>
+              <td>${esc(p.age)}</td>
+              <td><a class="btn primary" href="${term}">Terminal</a></td>
+            </tr>`;
+          })
+          .join('')}</tbody></table>`
+        : '';
+    } else if (kind === 'deployment') {
+      title = 'Deployments';
+      subtitle =
+        'Inferred from pod inventory (ReplicaSet-managed pods) · all workloads, not only failures';
+      empty =
+        'No deployments inferred yet. Needs kubernetes agents reporting pods.';
+      table = deployments.length
+        ? `<table>
+        <thead><tr><th>Agent</th><th>Cluster</th><th>Namespace</th><th>Deployment</th><th>Pods</th><th>Ready</th><th>Statuses</th><th></th></tr></thead>
+        <tbody>${deployments
+          .map((d) => {
+            const agentHref = `/dashboard/agents/${esc(d.agentId)}`;
+            const statusSummary = [...new Set(d.statuses)].join(', ') || '—';
+            const worst = d.statuses.find((s) =>
+              /CrashLoop|ImagePull|Error|Failed|OOM/i.test(s),
+            )
+              ? 'crit'
+              : d.statuses.some((s) => /Pending|ContainerCreating/i.test(s))
+                ? 'warn'
+                : d.readyPods >= d.pods && d.pods > 0
+                  ? 'ok'
+                  : 'off';
+            return `<tr>
+              <td><a class="agent-label-link" href="${agentHref}"><span class="agent-label">${esc(d.hostname)}</span></a></td>
+              <td>${esc(d.clusterName)}</td>
+              <td>${esc(d.namespace || '—')}</td>
+              <td><code>${esc(d.name)}</code></td>
+              <td>${esc(d.pods)}</td>
+              <td>${esc(d.readyPods)}/${esc(d.pods)}</td>
+              <td><span class="badge ${worst}">${esc(statusSummary)}</span></td>
+              <td><a class="btn" href="${agentHref}">Open agent</a></td>
+            </tr>`;
+          })
+          .join('')}</tbody></table>`
+        : '';
+    } else {
+      title = 'Docker';
+      subtitle =
+        'Full container inventory from docker-host agents · running and exited';
+      empty =
+        'No containers in inventory yet. Online docker-host agents will populate this on heartbeat.';
+      table = containers.length
+        ? `<table>
+        <thead><tr><th>Agent</th><th>Cluster</th><th>Name</th><th>Service</th><th>Status</th><th>Health</th><th>Restarts</th><th>Image</th><th>Age</th><th></th></tr></thead>
+        <tbody>${containers
+          .map((c) => {
+            const term = `/dashboard/agents/${esc(c.agentId)}/terminal?mode=container&name=${encodeURIComponent(c.name)}`;
+            return `<tr>
+              <td><a class="agent-label-link" href="/dashboard/agents/${esc(c.agentId)}"><span class="agent-label">${esc(c.hostname)}</span></a></td>
+              <td>${esc(c.clusterName)}</td>
+              <td><code>${esc(c.name)}</code></td>
+              <td>${esc(c.service)}</td>
+              <td><span class="badge ${podStatusClass(c.status)}">${esc(c.status)}</span></td>
+              <td>${esc(c.health)}</td>
+              <td>${esc(c.restarts)}</td>
+              <td><code>${esc(c.image)}</code></td>
+              <td>${esc(c.age)}</td>
+              <td><a class="btn primary" href="${term}">Terminal</a></td>
+            </tr>`;
+          })
+          .join('')}</tbody></table>`
+        : '';
+    }
+
+    return layout(
+      title,
+      subtitle,
+      `/dashboard/resources?kind=${kind}`,
+      `
+    <section>
+      <div class="source-tabs">${kindTabs}</div>
+      <p class="muted">Inventory across agents — includes healthy and failing resources. Failure triage stays under <a href="/dashboard">Live failures</a>.</p>
+      ${table || `<p class="empty">${esc(empty)}</p>`}
+    </section>`,
+      { nav: 'resources', resourceKind: kind },
     );
   }
 
@@ -351,6 +634,7 @@ export class DashboardController {
     body: {
       message?: string;
       history?: Array<{ role?: string; content?: string }>;
+      images?: Array<{ data?: string; mimeType?: string }>;
     },
   ) {
     const prepared = await this.prepareAskChat(id, body);
@@ -359,6 +643,7 @@ export class DashboardController {
       prepared.session,
       prepared.history,
       prepared.message,
+      prepared.images,
     );
     return { ok: true, ...result };
   }
@@ -371,6 +656,7 @@ export class DashboardController {
     body: {
       message?: string;
       history?: Array<{ role?: string; content?: string }>;
+      images?: Array<{ data?: string; mimeType?: string }>;
     },
     @Res() res: Response,
   ) {
@@ -404,6 +690,7 @@ export class DashboardController {
         prepared.session,
         prepared.history,
         prepared.message,
+        prepared.images,
       )) {
         write(ev);
         const flushable = res as unknown as { flush?: () => void };
@@ -421,25 +708,42 @@ export class DashboardController {
     body: {
       message?: string;
       history?: Array<{ role?: string; content?: string }>;
+      images?: Array<{ data?: string; mimeType?: string }>;
     },
   ) {
     const i = await this.incidentsService.getById(id);
     let prefill = resolveApplyPrefill(i);
     const target = resolveDeploymentTarget(i);
+    let liveInspect = '';
     if (target.deployment) {
-      const live = await this.clusterPrefill.sniffDeploymentContainer(
-        target.namespace,
-        target.deployment,
-        prefill.container || undefined,
-      );
+      const [live, inspect] = await Promise.all([
+        this.clusterPrefill.sniffDeploymentContainer(
+          target.namespace,
+          target.deployment,
+          prefill.container || undefined,
+        ),
+        this.clusterPrefill.inspectWorkload(
+          target.namespace,
+          target.deployment,
+        ),
+      ]);
       if (live) {
         prefill = mergeClusterPrefill(prefill, live);
       }
+      liveInspect = (inspect || '').trim();
     }
     const session = buildAskAgentSession(i, prefill);
     session.incidentId = id;
     session.agentId = i.agent?.id;
-    const message = (body.message || '').trim();
+    if (liveInspect) {
+      // Fresh kubectl snapshot — overrides stale CrashLoop / StartError on the incident row.
+      session.facts = `${session.facts}\n\nLiveNow (authoritative for current health):\n${liveInspect.slice(0, 2500)}`;
+    }
+    const images = sanitizeAskChatImages(body.images);
+    let message = (body.message || '').trim();
+    if (!message && images.length) {
+      message = 'Please analyze the attached screenshot(s) for this incident.';
+    }
     if (!message) {
       return { ok: false as const, error: 'Message is required' };
     }
@@ -455,7 +759,7 @@ export class DashboardController {
         role: m.role as 'user' | 'assistant',
         content: String(m.content).slice(0, 2000),
       }));
-    return { session, history, message };
+    return { session, history, message, images };
   }
 
   @Post('incidents/:id/ask-agent/apply')
@@ -875,8 +1179,76 @@ export class DashboardController {
     );
   }
 
+  @Get('agents')
+  @Header('Content-Type', 'text/html; charset=utf-8')
+  async agentsPage() {
+    const agents = await this.agentsService.listAgents();
+    const agentRows = agents
+      .map((a) => {
+        const statusClass =
+          a.status === 'online' ? 'ok' : a.status === 'revoked' ? 'crit' : 'off';
+        const actions =
+          a.status === 'revoked'
+            ? '<span class="muted">revoked</span>'
+            : `<form method="post" action="/dashboard/agents/${esc(a.id)}/revoke" onsubmit="return confirm('Revoke this agent immediately? Heartbeats and events will be rejected.');">
+                <button type="submit" class="btn danger">Revoke</button>
+              </form>`;
+        return `
+      <tr>
+        <td><a href="/dashboard/agents/${esc(a.id)}"><code>${esc(a.id)}</code></a></td>
+        <td><a href="/dashboard/agents/${esc(a.id)}">${esc(a.hostname)}</a></td>
+        <td>${esc(a.clusterName)}</td>
+        <td>${esc(a.environment)}</td>
+        <td><span class="badge ${statusClass}">${esc(a.status)}</span></td>
+        <td>${a.lastHeartbeatAt ? esc(new Date(a.lastHeartbeatAt).toISOString()) : '—'}</td>
+        <td>${esc(a.version)}</td>
+        <td>${actions}</td>
+      </tr>`;
+      })
+      .join('');
+
+    const online = agents.filter((a) => a.status === 'online').length;
+    const offline = agents.filter((a) => a.status === 'offline').length;
+
+    return layout(
+      'Agents',
+      'Registered collectors · click a host for inventory and terminal',
+      false,
+      `
+    <section class="metrics" aria-label="Agent status">
+      <div class="metric ok">
+        <div class="label">Online</div>
+        <div class="value">${online}</div>
+        <div class="hint">Heartbeating now</div>
+      </div>
+      <div class="metric warn">
+        <div class="label">Offline</div>
+        <div class="value">${offline}</div>
+        <div class="hint">No recent heartbeat</div>
+      </div>
+      <div class="metric">
+        <div class="label">Total</div>
+        <div class="value">${agents.length}</div>
+        <div class="hint">Including revoked</div>
+      </div>
+    </section>
+    <section>
+      <h2>Agents (${agents.length})</h2>
+      ${
+        agents.length
+          ? `<table>
+        <thead><tr><th>ID</th><th>Host</th><th>Cluster</th><th>Env</th><th>Status</th><th>Last heartbeat</th><th>Version</th><th>Actions</th></tr></thead>
+        <tbody>${agentRows}</tbody>
+      </table>`
+          : `<p class="empty">No agents registered yet.</p>`
+      }
+    </section>`,
+      { nav: 'agents' },
+    );
+  }
+
   @Post('agents/:id/revoke')
-  @Redirect('/dashboard', 303)
+  @Redirect('/dashboard/agents', 303)
   async revokeAgent(@Param('id') id: string) {
     await this.agentsService.revoke(id);
   }
@@ -948,6 +1320,13 @@ export class DashboardController {
           ? `<a href="${href}"><code>${esc(name)}</code></a>`
           : `<code>${esc(name || '—')}</code>`;
         const rowKey = `${ns}/${name}`;
+        const termHref =
+          ns && name
+            ? `/dashboard/agents/${esc(agent.id)}/terminal?mode=pod&namespace=${encodeURIComponent(ns)}&name=${encodeURIComponent(name)}`
+            : '';
+        const termCell = termHref
+          ? `<a class="btn primary" href="${termHref}">Terminal</a>`
+          : '—';
         return `
       <tr data-pod-key="${esc(rowKey)}">
         <td>${esc(ns || '—')}</td>
@@ -958,6 +1337,7 @@ export class DashboardController {
         <td data-f="cpu">${esc(p.cpu || '—')}</td>
         <td data-f="memory">${esc(p.memory || '—')}</td>
         <td data-f="age">${esc(p.age || '—')}</td>
+        <td data-f="term">${termCell}</td>
       </tr>`;
       })
       .join('');
@@ -965,6 +1345,12 @@ export class DashboardController {
     const containerRows = containers
       .map((c) => {
         const name = c.name || '';
+        const termHref = name
+          ? `/dashboard/agents/${esc(agent.id)}/terminal?mode=container&name=${encodeURIComponent(name)}`
+          : '';
+        const termCell = termHref
+          ? `<a class="btn primary" href="${termHref}">Terminal</a>`
+          : '—';
         return `
       <tr data-container-key="${esc(name)}">
         <td><code>${esc(name || '—')}</code></td>
@@ -974,6 +1360,7 @@ export class DashboardController {
         <td data-f="restarts">${esc(c.restarts ?? 0)}</td>
         <td data-f="image"><code>${esc(c.image || '—')}</code></td>
         <td data-f="age">${esc(c.age || '—')}</td>
+        <td data-f="term">${termCell}</td>
       </tr>`;
       })
       .join('');
@@ -984,15 +1371,21 @@ export class DashboardController {
       pollMs: 3000,
     });
 
+    const clusterTermHref = `/dashboard/agents/${esc(agent.id)}/terminal?mode=cluster`;
     const inventorySection = isDocker
       ? `
     <section>
-      <h2>Monitored containers (<span id="live-container-count">${containers.length}</span>)</h2>
-      <p class="muted">Docker containers matched by the agent watch filter on this host.</p>
+      <div class="section-head">
+        <div>
+          <h2>Monitored containers (<span id="live-container-count">${containers.length}</span>)</h2>
+          <p class="muted">Docker containers matched by the agent watch filter on this host. Terminal can inspect and mutate (restart, logs, exec).</p>
+        </div>
+        <a class="btn primary" href="${clusterTermHref}">Open host terminal</a>
+      </div>
       ${
         containers.length
           ? `<table id="live-container-table">
-        <thead><tr><th>Name</th><th>Service</th><th>Status</th><th>Health</th><th>Restarts</th><th>Image</th><th>Age</th></tr></thead>
+        <thead><tr><th>Name</th><th>Service</th><th>Status</th><th>Health</th><th>Restarts</th><th>Image</th><th>Age</th><th>Fix</th></tr></thead>
         <tbody>${containerRows}</tbody>
       </table>`
           : `<p class="empty" id="live-container-empty">No container inventory yet. Wait for the next agent heartbeat.</p>`
@@ -1000,12 +1393,17 @@ export class DashboardController {
     </section>`
       : `
     <section>
-      <h2>Monitored pods (<span id="live-pod-count">${pods.length}</span>)</h2>
-      <p class="muted">Click a pod for detail + history. CPU/memory require metrics-server in the cluster.</p>
+      <div class="section-head">
+        <div>
+          <h2>Monitored pods (<span id="live-pod-count">${pods.length}</span>)</h2>
+          <p class="muted">Click a pod for detail + history, or open Terminal to exec / kubectl-fix (lab: full mutate).</p>
+        </div>
+        <a class="btn primary" href="${clusterTermHref}">Open cluster terminal</a>
+      </div>
       ${
         pods.length
           ? `<table id="live-pod-table">
-        <thead><tr><th>Namespace</th><th>Name</th><th>Status</th><th>Ready</th><th>Restarts</th><th>CPU</th><th>Memory</th><th>Age</th></tr></thead>
+        <thead><tr><th>Namespace</th><th>Name</th><th>Status</th><th>Ready</th><th>Restarts</th><th>CPU</th><th>Memory</th><th>Age</th><th>Fix</th></tr></thead>
         <tbody>${podRows}</tbody>
       </table>`
           : `<p class="empty" id="live-pod-empty">No pod inventory yet. Wait for the next agent heartbeat after upgrading the agent.</p>`
@@ -1018,7 +1416,7 @@ export class DashboardController {
       false,
       `
     <section>
-      <p><a href="/dashboard">← Back to dashboard</a> · <a href="/dashboard/agents/${esc(agent.id)}/live">Live JSON</a></p>
+      <p><a href="/dashboard">← Back to dashboard</a> · <a href="/dashboard/agents/${esc(agent.id)}/live">Live JSON</a> · <a href="${clusterTermHref}">${isDocker ? 'Host terminal' : 'Cluster terminal'}</a></p>
       <h2>Agent</h2>
       <table>
         <tr><th>ID</th><td><code>${esc(agent.id)}</code></td></tr>
@@ -1034,7 +1432,113 @@ export class DashboardController {
       <p class="muted" id="live-poll-hint">Live refresh every 3s from agent heartbeats (~10s).</p>
     </section>
     ${inventorySection}`,
-      liveScript,
+      { script: liveScript, nav: 'agents' },
+    );
+  }
+
+  @Get('agents/:id/terminal')
+  @Header('Content-Type', 'text/html; charset=utf-8')
+  async agentTerminal(
+    @Param('id') id: string,
+    @Query('mode') modeParam?: string,
+    @Query('namespace') namespace?: string,
+    @Query('name') name?: string,
+  ) {
+    const agent = await this.agentsService.getAgent(id);
+    const isDocker = agentMode(agent) === 'docker-host';
+    const modeRaw = (modeParam || 'cluster').trim();
+    const mode =
+      modeRaw === 'pod' || modeRaw === 'container' || modeRaw === 'cluster'
+        ? modeRaw
+        : 'cluster';
+
+    if (mode === 'pod' && isDocker) {
+      return layout(
+        'Terminal unavailable',
+        'Pod exec requires a kubernetes agent',
+        false,
+        `<section><p class="crit-note">This agent is docker-host. Use container terminal instead.</p>
+         <p><a href="/dashboard/agents/${esc(id)}">← Back</a></p></section>`,
+        { nav: 'agents' },
+      );
+    }
+    if (mode === 'container' && !isDocker) {
+      return layout(
+        'Terminal unavailable',
+        'Container exec requires a docker-host agent',
+        false,
+        `<section><p class="crit-note">This agent is kubernetes. Use pod or cluster terminal instead.</p>
+         <p><a href="/dashboard/agents/${esc(id)}">← Back</a></p></section>`,
+        { nav: 'agents' },
+      );
+    }
+    if (mode === 'pod' && (!namespace || !name)) {
+      return layout(
+        'Terminal unavailable',
+        'Missing pod namespace/name',
+        false,
+        `<section><p class="crit-note">Pod terminal needs namespace and name query params.</p>
+         <p><a href="/dashboard/agents/${esc(id)}">← Back</a></p></section>`,
+        { nav: 'agents' },
+      );
+    }
+    if (mode === 'container' && !name) {
+      return layout(
+        'Terminal unavailable',
+        'Missing container name',
+        false,
+        `<section><p class="crit-note">Container terminal needs name query param.</p>
+         <p><a href="/dashboard/agents/${esc(id)}">← Back</a></p></section>`,
+        { nav: 'agents' },
+      );
+    }
+
+    const title =
+      mode === 'pod'
+        ? `Terminal · ${namespace}/${name}`
+        : mode === 'container'
+          ? `Terminal · ${name}`
+          : isDocker
+            ? `Host terminal · ${agent.hostname}`
+            : `Cluster terminal · ${agent.clusterName}`;
+    const subtitle =
+      mode === 'cluster'
+        ? 'Lab shell with full mutate access (kubectl/docker on this API host).'
+        : 'Interactive exec session — inspect and change inside the workload.';
+
+    const qs = new URLSearchParams({
+      agentId: id,
+      mode,
+    });
+    if (namespace) qs.set('namespace', namespace);
+    if (name) qs.set('name', name);
+
+    return layout(
+      title,
+      subtitle,
+      false,
+      `
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css" />
+    <section class="term-page">
+      <div class="section-head">
+        <div>
+          <p class="muted" style="margin:0">
+            <a href="/dashboard/agents/${esc(id)}">← Agent</a>
+            · <span class="badge warn">lab · full mutate</span>
+            · ${esc(mode)} session
+          </p>
+        </div>
+        <button type="button" class="btn" id="term-reconnect">Reconnect</button>
+      </div>
+      <div id="term" class="term-frame"></div>
+      <p class="muted" id="term-status">Connecting…</p>
+    </section>
+    <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.js"></script>`,
+      {
+        nav: 'agents',
+        script: terminalPageScript(qs.toString()),
+      },
     );
   }
 
@@ -1103,7 +1607,7 @@ export class DashboardController {
       false,
       `
     <section>
-      <p><a href="/dashboard">← Dashboard</a> · <a href="/dashboard/agents/${esc(agent.id)}">← Agent ${esc(agent.hostname)}</a> · <a href="/dashboard/agents/${esc(agent.id)}/live">Live JSON</a></p>
+      <p><a href="/dashboard">← Dashboard</a> · <a href="/dashboard/agents/${esc(agent.id)}">← Agent ${esc(agent.hostname)}</a> · <a href="/dashboard/agents/${esc(agent.id)}/live">Live JSON</a> · <a class="btn primary" href="/dashboard/agents/${esc(agent.id)}/terminal?mode=pod&namespace=${encodeURIComponent(namespace)}&name=${encodeURIComponent(name)}">Open terminal</a></p>
       <h2>Live status <span class="muted" id="live-poll-hint">(refresh 3s)</span></h2>
       <table>
         <tr><th>Namespace</th><td>${esc(namespace)}</td></tr>
@@ -1142,7 +1646,7 @@ export class DashboardController {
           : `<p class="empty">No stored events for this pod yet.</p>`
       }
     </section>`,
-      liveScript,
+      { script: liveScript, nav: 'agents' },
     );
   }
 
@@ -1198,6 +1702,7 @@ no access to: secrets, configmaps (write), any mutating verbs</pre>
 
       <p class="muted">This page is intended for buyer security reviews. It mirrors the product posture of the MVP agent and SaaS.</p>
     </section>`,
+      { nav: 'security' },
     );
   }
 
@@ -1264,6 +1769,7 @@ no access to: secrets, configmaps (write), any mutating verbs</pre>
           : `<p class="empty">No customer patterns yet. Add one above (example: <code>customerId=[0-9]+</code>).</p>`
       }
     </section>`,
+      { nav: 'redaction' },
     );
   }
 
@@ -1360,6 +1866,7 @@ no access to: secrets, configmaps (write), any mutating verbs</pre>
         <li>Re-registering the <em>same</em> cluster name always allowed (agent replace / dedupe).</li>
       </ol>
     </section>`,
+      { nav: 'license' },
     );
   }
 
@@ -1370,13 +1877,34 @@ no access to: secrets, configmaps (write), any mutating verbs</pre>
   }
 }
 
+type DashboardNav =
+  | 'failures'
+  | 'agents'
+  | 'resources'
+  | 'security'
+  | 'redaction'
+  | 'license';
+
+type ResourceNavKind = 'pod' | 'deployment' | 'docker';
+
 function layout(
   title: string,
   subtitle: string,
   autoRefresh: boolean | string,
   body: string,
-  script = '',
+  options:
+    | string
+    | { script?: string; nav?: DashboardNav; resourceKind?: ResourceNavKind } = '',
 ): string {
+  const script = typeof options === 'string' ? options : options.script || '';
+  const nav: DashboardNav =
+    typeof options === 'string' ? 'failures' : options.nav || 'failures';
+  const resourceKind: ResourceNavKind | undefined =
+    typeof options === 'string' ? undefined : options.resourceKind;
+  const resourcesOpen = nav === 'resources' || Boolean(resourceKind);
+  const navClass = (id: DashboardNav) => (nav === id ? 'active' : '');
+  const resourceChildClass = (id: ResourceNavKind) =>
+    resourceKind === id ? 'active' : '';
   const refreshScript = autoRefresh
     ? `<script>
 (function(){
@@ -1395,103 +1923,314 @@ function layout(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${esc(title)}</title>
+  <title>${esc(title)} · OpsPilot</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@450;600&display=swap" rel="stylesheet" />
   <style>
     :root {
-      --bg: #0f1419;
-      --panel: #1a2332;
-      --text: #e7ecf3;
-      --muted: #8b9bb4;
-      --ok: #3dd68c;
-      --warn: #f5a524;
-      --crit: #f31260;
-      --off: #889096;
-      --line: #2a3548;
-      --accent: #5b9fd4;
+      --bg: #eef1f4;
+      --panel: #ffffff;
+      --text: #15202b;
+      --ink-soft: #3d4f63;
+      --muted: #6b7c90;
+      --ok: #1a7f4b;
+      --ok-bg: #e8f6ee;
+      --warn: #9a6700;
+      --warn-bg: #fff6e0;
+      --crit: #b42318;
+      --crit-bg: #fdeceb;
+      --off: #667788;
+      --off-bg: #eef1f4;
+      --line: #dde3ea;
+      --line-strong: #c5ced9;
+      --accent: #0f7a6c;
+      --accent-soft: #e6f4f1;
+      --accent-ink: #0a5c52;
+      --sidebar: #18212c;
+      --sidebar-muted: #8a9bb0;
+      --sidebar-hover: #222d3b;
+      --mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+      --sans: "DM Sans", system-ui, sans-serif;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
-      background: radial-gradient(1200px 600px at 10% -10%, #1e3a5f 0%, transparent 50%),
-                  radial-gradient(900px 500px at 100% 0%, #243447 0%, transparent 45%),
-                  var(--bg);
-      color: var(--text);
       min-height: 100vh;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      display: grid;
+      grid-template-columns: 232px minmax(0, 1fr);
     }
-    header {
-      padding: 2rem 2rem 1rem;
+    a { color: var(--accent-ink); }
+    .sidebar {
+      background: var(--sidebar);
+      color: #f3f6f9;
+      padding: 1.25rem 0.9rem 1.5rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.5rem;
+      border-right: 1px solid #101820;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      z-index: 30;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.7rem;
+      padding: 0.35rem 0.55rem;
+      text-decoration: none;
+      color: inherit;
+    }
+    .brand-mark {
+      width: 2rem; height: 2rem; border-radius: 8px;
+      background: linear-gradient(145deg, #1aa392, #0f7a6c);
+      display: grid; place-items: center;
+      font-weight: 700; font-size: 0.78rem; color: #041513;
+      letter-spacing: -0.02em;
+    }
+    .brand-name { font-weight: 700; font-size: 1.05rem; letter-spacing: -0.03em; }
+    .brand-env {
+      margin-left: auto;
+      font-size: 0.68rem;
+      color: var(--sidebar-muted);
+      border: 1px solid #2c3a4b;
+      border-radius: 999px;
+      padding: 0.15rem 0.45rem;
+    }
+    .side-nav { display: grid; gap: 0.2rem; }
+    .side-nav-label {
+      font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.08em;
+      color: var(--sidebar-muted); padding: 0.55rem 0.7rem 0.35rem;
+    }
+    .side-nav a {
+      display: block;
+      padding: 0.55rem 0.7rem; border-radius: 8px;
+      color: #c5d0de; font-size: 0.9rem; font-weight: 500;
+      text-decoration: none;
+    }
+    .side-nav a:hover { background: var(--sidebar-hover); color: #fff; }
+    .side-nav a.active {
+      background: rgba(26, 163, 146, 0.16);
+      color: #fff;
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    .side-nav-group {
+      border-radius: 8px;
+    }
+    .side-nav-group > summary {
+      list-style: none; cursor: pointer;
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 0.5rem; padding: 0.55rem 0.7rem; border-radius: 8px;
+      color: #c5d0de; font-size: 0.9rem; font-weight: 500;
+      user-select: none;
+    }
+    .side-nav-group > summary::-webkit-details-marker { display: none; }
+    .side-nav-group > summary:hover { background: var(--sidebar-hover); color: #fff; }
+    .side-nav-group[open] > summary,
+    .side-nav-group.is-active > summary {
+      color: #fff;
+      background: rgba(26, 163, 146, 0.12);
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    .side-nav-chevron {
+      width: 0.55rem; height: 0.55rem;
+      border-right: 1.5px solid currentColor;
+      border-bottom: 1.5px solid currentColor;
+      transform: rotate(-45deg);
+      opacity: 0.7; transition: transform .15s ease;
+      flex-shrink: 0;
+    }
+    .side-nav-group[open] > summary .side-nav-chevron {
+      transform: rotate(45deg);
+    }
+    .side-nav-children {
+      display: grid; gap: 0.1rem;
+      padding: 0.15rem 0 0.35rem 0.55rem;
+      margin: 0 0 0.15rem 0.55rem;
+      border-left: 1px solid #2c3a4b;
+    }
+    .side-nav-children a {
+      padding: 0.4rem 0.65rem; font-size: 0.84rem; font-weight: 500;
+      color: #9aabbf;
+    }
+    .side-nav-children a.active {
+      color: #fff;
+      background: rgba(26, 163, 146, 0.18);
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    .sidebar-foot {
+      margin-top: auto; padding: 0.7rem; border-radius: 10px;
+      background: #121a24; border: 1px solid #243041;
+      font-size: 0.78rem; color: var(--sidebar-muted); line-height: 1.45;
+    }
+    .sidebar-foot a { color: #9fe0d4; }
+    .shell { min-width: 0; display: flex; flex-direction: column; min-height: 100vh; }
+    .topbar {
+      display: flex; align-items: flex-end; justify-content: space-between;
+      gap: 1rem; padding: 1.35rem 1.75rem 1rem;
+      background: var(--panel);
       border-bottom: 1px solid var(--line);
     }
-    nav { margin-top: 0.85rem; display: flex; gap: 1rem; flex-wrap: wrap; }
-    nav a { color: var(--accent); text-decoration: none; font-size: 0.9rem; }
-    nav a:hover { text-decoration: underline; }
-    h1 { margin: 0; font-size: 1.75rem; letter-spacing: -0.02em; }
-    .sub { color: var(--muted); margin-top: 0.35rem; font-size: 0.95rem; }
-    main { padding: 1.5rem 2rem 3rem; display: grid; gap: 1.5rem; }
+    .topbar h1 {
+      margin: 0; font-size: 1.45rem; letter-spacing: -0.03em; font-weight: 700;
+    }
+    .sub { color: var(--muted); font-size: 0.92rem; }
+    .topbar .sub { margin: 0.25rem 0 0; }
+    .top-actions { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+    .chip {
+      font-size: 0.75rem; font-weight: 600; color: var(--ink-soft);
+      background: var(--bg); border: 1px solid var(--line);
+      border-radius: 999px; padding: 0.35rem 0.65rem;
+    }
+    main { padding: 1.25rem 1.75rem 2.5rem; display: grid; gap: 1.1rem; }
     section {
-      background: color-mix(in srgb, var(--panel) 92%, transparent);
+      background: var(--panel);
       border: 1px solid var(--line);
       border-radius: 12px;
-      padding: 1.25rem;
+      padding: 1.15rem 1.2rem;
       overflow-x: auto;
     }
-    h2 { margin: 0 0 1rem; font-size: 1.1rem; }
+    section.metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.75rem;
+      padding: 0;
+      background: transparent;
+      border: 0;
+      overflow: visible;
+    }
+    .metric {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 0.95rem 1rem;
+    }
+    .metric .label { color: var(--muted); font-size: 0.78rem; font-weight: 600; }
+    .metric .value {
+      margin-top: 0.35rem; font-size: 1.55rem; font-weight: 700;
+      letter-spacing: -0.03em;
+    }
+    .metric .hint { margin-top: 0.2rem; font-size: 0.75rem; color: var(--muted); }
+    .metric.ok .value { color: var(--ok); }
+    .metric.warn .value { color: var(--warn); }
+    .metric.crit .value { color: var(--crit); }
+    h2 { margin: 0 0 0.35rem; font-size: 1.05rem; letter-spacing: -0.02em; }
+    h3 { margin: 1.25rem 0 0.5rem; font-size: 1rem; color: var(--ink-soft); }
+    .section-head {
+      display: flex; align-items: flex-start; justify-content: space-between;
+      gap: 1rem; margin-bottom: 1rem; flex-wrap: wrap;
+    }
+    .section-head .muted { margin: 0.25rem 0 0; }
+    .section-head .btn { flex-shrink: 0; align-self: center; }
+    .term-page { padding: 0.85rem 1rem 1rem; }
+    .term-frame {
+      height: min(70vh, 640px);
+      border: 1px solid var(--line-strong);
+      border-radius: 10px;
+      overflow: hidden;
+      background: #0c1017;
+      padding: 0.5rem;
+    }
+    .term-frame .xterm { height: 100%; }
+    .term-frame .xterm-viewport { overflow-y: auto !important; }
     .source-tabs {
-      display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 0 0 0.85rem;
+      display: flex; gap: 0.15rem; flex-wrap: wrap;
+      margin: 0 0 0.85rem; border-bottom: 1px solid var(--line);
     }
     .source-tabs .tab {
       display: inline-flex; align-items: center; gap: 0.35rem;
-      padding: 0.35rem 0.75rem; border-radius: 999px;
-      border: 1px solid var(--line); background: #121820;
-      color: var(--muted); text-decoration: none; font-size: 0.85rem;
+      padding: 0.7rem 0.85rem 0.8rem;
+      border: 0; border-bottom: 2px solid transparent; border-radius: 0;
+      background: transparent; color: var(--muted);
+      text-decoration: none; font-size: 0.88rem; font-weight: 600;
+      margin-bottom: -1px;
     }
-    .source-tabs .tab:hover { border-color: var(--accent); color: var(--text); }
+    .source-tabs .tab:hover { color: var(--text); }
     .source-tabs .tab.active {
-      background: rgba(91, 159, 212, 0.15); border-color: var(--accent); color: #dce9ff;
+      color: var(--accent-ink);
+      border-bottom-color: var(--accent);
+      background: transparent;
     }
     .source-tabs .tab-count {
       display: inline-block; min-width: 1.1rem; text-align: center;
-      font-size: 0.75rem; font-weight: 700; color: inherit;
+      font-size: 0.72rem; font-weight: 700;
+      background: var(--bg); color: var(--ink-soft);
+      border-radius: 999px; padding: 0.05rem 0.4rem;
     }
-    h3 { margin: 1.25rem 0 0.5rem; font-size: 1rem; color: #c5d4ea; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
-    th, td { text-align: left; padding: 0.65rem 0.5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
-    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; }
-    code { font-size: 0.8rem; color: #9ec1ff; }
+    .source-tabs .tab.active .tab-count {
+      background: var(--accent-soft); color: var(--accent-ink);
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 0.75rem 0.65rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th {
+      color: var(--muted); font-weight: 700; font-size: 0.72rem;
+      text-transform: uppercase; letter-spacing: 0.05em;
+      background: #fafbfc;
+    }
+    tr:last-child td { border-bottom: 0; }
+    tr:hover td { background: #f8fafb; }
+    code {
+      font-family: var(--mono); font-size: 0.78rem; color: var(--accent-ink);
+      background: var(--accent-soft); padding: 0.1rem 0.35rem; border-radius: 4px;
+    }
     pre {
-      background: #0c1017;
+      background: #f4f7f9;
       border: 1px solid var(--line);
       border-radius: 8px;
       padding: 1rem;
       overflow-x: auto;
       font-size: 0.8rem;
-      color: #b8c7a6;
+      font-family: var(--mono);
+      color: #2a3a2e;
     }
-    .cause code { color: #f5c97a; font-weight: 600; white-space: nowrap; }
+    .cause code { color: #8a5a00; background: var(--warn-bg); font-weight: 600; white-space: nowrap; }
     .msg { max-width: 22rem; color: var(--text); line-height: 1.35; }
-    .fix { max-width: 20rem; color: #9fd4c2; line-height: 1.4; font-size: 0.85rem; }
+    .fix { max-width: 20rem; color: var(--ink-soft); line-height: 1.4; font-size: 0.85rem; }
     .logs {
-      max-width: 18rem; color: #b8c7a6;
-      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      max-width: 18rem; color: #3d5240;
+      font-family: var(--mono);
       font-size: 0.75rem; line-height: 1.35; white-space: pre-wrap; word-break: break-word;
     }
     .ctx { max-width: 14rem; color: var(--muted); font-size: 0.8rem; line-height: 1.35; white-space: pre-wrap; }
-    .badge { display: inline-block; padding: 0.15rem 0.5rem; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
-    .ok { background: rgba(61,214,140,.15); color: var(--ok); }
-    .off { background: rgba(136,144,150,.15); color: var(--off); }
-    .warn { background: rgba(245,165,36,.15); color: var(--warn); }
-    .crit { background: rgba(243,18,96,.15); color: var(--crit); }
+    .badge {
+      display: inline-flex; align-items: center; gap: 0.3rem;
+      padding: 0.18rem 0.5rem; border-radius: 999px; font-size: 0.72rem; font-weight: 700;
+    }
+    .badge.ok { background: var(--ok-bg); color: var(--ok); }
+    .badge.off { background: var(--off-bg); color: var(--off); }
+    .badge.warn { background: var(--warn-bg); color: var(--warn); }
+    .badge.crit { background: var(--crit-bg); color: var(--crit); }
+    .agent-label-link { text-decoration: none; }
+    .agent-label {
+      display: inline-flex; align-items: center;
+      max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      padding: 0.18rem 0.55rem; border-radius: 999px;
+      background: var(--accent-soft); color: var(--accent-ink);
+      font-size: 0.75rem; font-weight: 700; letter-spacing: -0.01em;
+      border: 1px solid #b7ddd6;
+    }
+    .agent-label-link:hover .agent-label {
+      border-color: var(--accent); filter: brightness(0.98);
+    }
     .empty, .muted { color: var(--muted); }
     .prose ul { line-height: 1.55; color: var(--text); }
     .prose p { line-height: 1.55; max-width: 52rem; }
     .btn {
-      background: #243447; color: var(--text); border: 1px solid var(--line);
-      border-radius: 6px; padding: 0.3rem 0.65rem; font-size: 0.8rem; cursor: pointer;
+      background: var(--panel); color: var(--text); border: 1px solid var(--line-strong);
+      border-radius: 8px; padding: 0.35rem 0.7rem; font-size: 0.8rem; font-weight: 600; cursor: pointer;
+      font-family: inherit;
     }
-    .btn:hover { border-color: var(--accent); }
-    .btn.danger { color: #ff8fab; border-color: rgba(243,18,96,.35); }
-    .btn.primary { background: #2a4a6a; border-color: var(--accent); color: #dce9ff; text-decoration: none; display: inline-block; }
+    .btn:hover { border-color: var(--accent); color: var(--accent-ink); }
+    .btn.danger { color: var(--crit); border-color: #f3b4ae; background: #fff8f7; }
+    .btn.primary {
+      background: var(--accent); border-color: var(--accent); color: #fff;
+      text-decoration: none; display: inline-block;
+    }
+    .btn.primary:hover { filter: brightness(1.05); color: #fff; }
     a.btn { text-decoration: none; }
     .autofix-col { min-width: 9.5rem; position: sticky; left: 0; background: var(--panel); z-index: 1; }
     .autofix-btn { font-weight: 700; white-space: nowrap; font-size: 0.75rem; }
@@ -1522,33 +2261,39 @@ function layout(
     }
     .ask-widget.maximized .chatbox {
       width: 100%; height: 100%;
-      border-radius: 0; border-left: 0; border-right: 0;
+      border-radius: 0; border: 0;
       box-shadow: none;
+    }
+    .ask-widget.maximized .chat-log {
+      max-width: 52rem; width: 100%; margin: 0 auto;
+    }
+    .ask-widget.maximized .chatbox-dock {
+      max-width: 52rem; width: 100%; margin: 0 auto;
     }
     .ask-dock {
       display: none; pointer-events: auto; position: relative;
       align-items: flex-end; justify-content: center;
       padding: 0.45rem 0.85rem 0.55rem;
-      background: linear-gradient(180deg, rgba(36,48,64,.72), rgba(18,24,32,.88));
+      background: rgba(24, 33, 44, 0.92);
       border: 1px solid rgba(255,255,255,.12);
       border-radius: 22px;
-      box-shadow: 0 12px 32px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.12);
-      backdrop-filter: blur(16px);
+      box-shadow: 0 12px 32px rgba(0,0,0,.25);
+      backdrop-filter: blur(12px);
     }
     .ask-widget.minimized .ask-dock { display: flex; }
     .ask-dock-icon {
       width: 3.4rem; height: 3.4rem; border: 0; cursor: pointer; padding: 0;
       border-radius: 18px;
-      background: linear-gradient(145deg, #5b9fd4, #3dd68c);
-      color: #0c1017; font-weight: 800; font-size: 0.82rem;
-      box-shadow: 0 8px 18px rgba(0,0,0,.35);
+      background: linear-gradient(145deg, #1aa392, #0f7a6c);
+      color: #041513; font-weight: 800; font-size: 0.82rem;
+      box-shadow: 0 8px 18px rgba(0,0,0,.2);
       transition: transform .16s ease;
     }
-    .ask-dock-icon:hover { transform: scale(1.18) translateY(-6px); }
+    .ask-dock-icon:hover { transform: scale(1.12) translateY(-4px); }
     .ask-dock-label {
       position: absolute; left: 50%; bottom: calc(100% + 0.4rem); transform: translateX(-50%);
-      background: #1a2332; color: var(--text); font-size: 0.72rem; font-weight: 600;
-      padding: 0.2rem 0.45rem; border-radius: 6px; border: 1px solid var(--line);
+      background: var(--text); color: #fff; font-size: 0.72rem; font-weight: 600;
+      padding: 0.2rem 0.45rem; border-radius: 6px;
       opacity: 0; pointer-events: none; white-space: nowrap;
     }
     .ask-dock:hover .ask-dock-label { opacity: 1; }
@@ -1564,11 +2309,11 @@ function layout(
       display: grid;
       grid-template-rows: auto minmax(0, 1fr) auto;
       min-width: 0;
-      background: #121820;
-      border: 1px solid var(--line);
+      background: var(--panel);
+      border: 1px solid var(--line-strong);
       border-radius: 16px;
       overflow: hidden;
-      box-shadow: 0 18px 50px rgba(0,0,0,.45);
+      box-shadow: 0 18px 40px rgba(21, 32, 43, 0.14);
     }
     .chatbox-head {
       display: grid;
@@ -1577,8 +2322,8 @@ function layout(
       gap: 0.6rem;
       min-width: 0;
       padding: 0.7rem 0.75rem;
-      border-bottom: 1px solid var(--line);
-      background: #0f6e6e;
+      border-bottom: 1px solid rgba(0,0,0,.08);
+      background: var(--accent);
       cursor: grab;
       user-select: none;
       touch-action: none;
@@ -1589,12 +2334,12 @@ function layout(
     .chatbox-avatar {
       width: 2.35rem; height: 2.35rem; border-radius: 10px;
       display: grid; place-items: center;
-      background: linear-gradient(145deg, #5b9fd4, #3dd68c);
-      color: #0c1017; font-weight: 800; font-size: 0.78rem; letter-spacing: 0.02em;
+      background: rgba(255,255,255,.2);
+      color: #fff; font-weight: 800; font-size: 0.78rem; letter-spacing: 0.02em;
       flex-shrink: 0;
     }
-    .chatbox-title { font-weight: 700; font-size: 0.95rem; color: #f4fffe; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .chatbox-sub { color: rgba(244,255,254,.78); font-size: 0.75rem; margin-top: 0.12rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .chatbox-title { font-weight: 700; font-size: 0.95rem; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chatbox-sub { color: rgba(255,255,255,.82); font-size: 0.75rem; margin-top: 0.12rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .chat-log {
       padding: 1.15rem 1.1rem 0.5rem;
       overflow-x: hidden;
@@ -1602,21 +2347,19 @@ function layout(
       min-height: 0;
       min-width: 0;
       display: flex; flex-direction: column; gap: 0.85rem;
-      background:
-        radial-gradient(900px 280px at 10% 0%, rgba(91,159,212,.08), transparent 55%),
-        #10161e;
+      background: #f7f9fb;
     }
     .chat-row { display: flex; gap: 0.65rem; align-items: flex-end; max-width: 100%; min-width: 0; }
     .chat-row.bot { align-self: stretch; }
     .chat-row.user { align-self: stretch; flex-direction: row-reverse; }
-    .chat-row.sys { align-self: center; max-width: 100%; }
+    .chat-row.sys { align-self: flex-start; max-width: 100%; margin-left: 2.35rem; }
     .msg-avatar {
       width: 1.7rem; height: 1.7rem; border-radius: 8px;
       display: grid; place-items: center; font-size: 0.62rem; font-weight: 800;
       flex-shrink: 0;
     }
-    .chat-row.bot .msg-avatar { background: #243447; color: #9ec1ff; }
-    .chat-row.user .msg-avatar { background: #2a4a6a; color: #dce9ff; }
+    .chat-row.bot .msg-avatar { background: var(--accent-soft); color: var(--accent-ink); }
+    .chat-row.user .msg-avatar { background: #d9eee9; color: var(--accent-ink); }
     .chat-bubble {
       padding: 0.75rem 0.9rem; border-radius: 14px; line-height: 1.5; font-size: 0.92rem;
       flex: 0 1 auto; min-width: 0; max-width: calc(100% - 2.4rem);
@@ -1624,19 +2367,23 @@ function layout(
     }
     .chat-bubble code { white-space: pre-wrap; word-break: break-word; }
     .chat-row.bot .chat-bubble {
-      background: #1c2736; color: var(--text);
+      background: var(--panel); color: var(--text); border: 1px solid var(--line);
       border-top-left-radius: 5px;
     }
     .chat-row.user .chat-bubble {
-      background: #2d5f8a; color: #f2f7ff;
+      background: #d9eee9; color: var(--accent-ink);
       border-top-right-radius: 5px;
     }
     .chat-row.sys .chat-bubble {
       background: transparent; color: var(--muted); font-size: 0.8rem;
-      padding: 0.2rem 0; text-align: center;
+      padding: 0.15rem 0; text-align: left;
+      max-width: none; white-space: nowrap; overflow-wrap: normal; word-break: normal;
     }
     .chat-row.sys.chat-blink .chat-bubble {
       animation: ask-blink 1.1s ease-in-out infinite;
+    }
+    .chat-row.sys:not(.chat-blink) .chat-bubble {
+      animation: none; opacity: 1;
     }
     @keyframes ask-blink {
       0%, 100% { opacity: 1; }
@@ -1647,7 +2394,7 @@ function layout(
     }
     .ask-caret {
       display: inline-block; width: 0.45em; margin-left: 1px;
-      border-right: 2px solid #9ec1ff; animation: ask-caret-blink 0.8s step-end infinite;
+      border-right: 2px solid var(--accent); animation: ask-caret-blink 0.8s step-end infinite;
       vertical-align: -0.05em;
     }
     @keyframes ask-caret-blink {
@@ -1658,25 +2405,25 @@ function layout(
       align-self: stretch;
       margin: 0.15rem 0 0.35rem 2.35rem;
       padding: 0.85rem 0.9rem;
-      border-left: 2px solid #3a4d66;
-      background: rgba(20, 28, 40, 0.65);
+      border-left: 2px solid var(--line-strong);
+      background: #eef3f6;
       border-radius: 0 8px 8px 0;
       min-height: 7.5rem;
       max-height: 16rem;
       overflow: auto;
       font-size: 0.82rem;
-      color: #8fa3bc;
+      color: var(--ink-soft);
       line-height: 1.5;
     }
     .ask-think-tools { display: grid; gap: 0.35rem; margin-bottom: 0.55rem; }
-    .ask-think-tool { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; color: #9ec1ff; }
-    .ask-think-tool.done { color: #7d93ab; }
-    .ask-think-tool.err { color: #e8a0a0; }
+    .ask-think-tool { font-family: var(--mono); font-size: 0.78rem; color: var(--accent-ink); }
+    .ask-think-tool.done { color: var(--muted); }
+    .ask-think-tool.err { color: var(--crit); }
     .ask-think-body { white-space: pre-wrap; word-break: break-word; opacity: 0.92; min-height: 3.5rem; }
     .chatbox-dock {
       padding: 0.7rem 1rem 1rem;
       border-top: 1px solid var(--line);
-      background: #17202c;
+      background: var(--panel);
       display: grid; gap: 0.55rem;
     }
     .chat-inline-chips {
@@ -1685,20 +2432,51 @@ function layout(
     }
     .chat-inline-chip {
       border-radius: 999px; padding: 0.4rem 0.75rem; font-size: 0.8rem;
-      background: #243447; color: var(--text); cursor: pointer;
-      border: 1px solid var(--line); text-align: left;
+      background: var(--bg); color: var(--text); cursor: pointer;
+      border: 1px solid var(--line); text-align: left; font-family: inherit;
     }
-    .chat-inline-chip:hover { border-color: var(--accent); }
+    .chat-inline-chip:hover { border-color: var(--accent); color: var(--accent-ink); }
     .chat-confirm { display: flex; gap: 0.5rem; flex-wrap: wrap; }
     .chat-confirm[hidden] { display: none !important; }
     .chatbox-dock { flex-shrink: 0; min-width: 0; }
+    .chat-attach-row {
+      display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0 0 0.45rem;
+      min-height: 0;
+    }
+    .chat-attach-row:empty { display: none; }
+    .chat-attach-thumb {
+      position: relative; width: 56px; height: 56px; border-radius: 10px;
+      overflow: hidden; border: 1px solid var(--line-strong); background: #e8eef2;
+      flex: 0 0 auto;
+    }
+    .chat-attach-thumb img {
+      width: 100%; height: 100%; object-fit: cover; display: block;
+    }
+    .chat-attach-x {
+      position: absolute; top: 2px; right: 2px; width: 18px; height: 18px;
+      border: 0; border-radius: 999px; background: rgba(15,23,42,0.72); color: #fff;
+      font-size: 11px; line-height: 1; cursor: pointer; padding: 0;
+    }
+    .chat-bubble-imgs {
+      display: flex; flex-wrap: wrap; gap: 0.35rem; margin-bottom: 0.35rem;
+    }
+    .chat-bubble-imgs img {
+      max-width: 160px; max-height: 120px; border-radius: 8px;
+      border: 1px solid var(--line); object-fit: cover;
+    }
     .chat-composer {
-      display: flex; align-items: flex-end; gap: 0.55rem;
-      background: #0c1017; border: 1px solid var(--line);
-      border-radius: 16px; padding: 0.45rem 0.5rem 0.45rem 0.85rem;
+      display: flex; align-items: flex-end; gap: 0.45rem;
+      background: #f4f7f9; border: 1px solid var(--line-strong);
+      border-radius: 16px; padding: 0.45rem 0.5rem 0.45rem 0.55rem;
       min-width: 0;
     }
     .chat-composer:focus-within { border-color: var(--accent); }
+    .chat-attach-btn {
+      flex: 0 0 auto; border: 0; background: transparent; color: var(--muted);
+      cursor: pointer; border-radius: 10px; width: 2.1rem; height: 2.1rem;
+      font-size: 1.15rem; line-height: 1; padding: 0; font-family: inherit;
+    }
+    .chat-attach-btn:hover { color: var(--accent-ink); background: rgba(0,0,0,0.04); }
     .chat-composer textarea {
       flex: 1 1 auto; min-width: 0; resize: none; border: 0; outline: none; background: transparent;
       color: var(--text); font: inherit; font-size: 0.95rem; line-height: 1.4;
@@ -1706,10 +2484,12 @@ function layout(
     }
     .chat-send {
       flex: 0 0 auto; border: 0; cursor: pointer; border-radius: 12px;
-      background: #5b9fd4; color: #0c1017; font-weight: 700;
+      background: var(--accent); color: #fff; font-weight: 700;
       padding: 0.5rem 0.9rem; font-size: 0.85rem; white-space: nowrap;
+      font-family: inherit;
     }
     .chat-send:hover { filter: brightness(1.08); }
+    .chat-send:disabled { opacity: 0.55; cursor: not-allowed; filter: none; }
     .cmd-block { margin-bottom: 1rem; }
     .cmd-block.preview pre { opacity: 0.55; user-select: none; filter: blur(0.4px); }
     .cmd-head { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; margin-bottom: 0.35rem; }
@@ -1719,30 +2499,66 @@ function layout(
     .crit-note { color: var(--crit); font-weight: 600; }
     .apply-form label { display: grid; gap: 0.25rem; font-size: 0.8rem; color: var(--muted); }
     .apply-form input, .apply-form select {
-      background: #0c1017; border: 1px solid var(--line); color: var(--text);
-      border-radius: 6px; padding: 0.45rem 0.6rem; font-size: 0.9rem;
+      background: var(--panel); border: 1px solid var(--line-strong); color: var(--text);
+      border-radius: 8px; padding: 0.45rem 0.6rem; font-size: 0.9rem; font-family: inherit;
     }
     .add-form { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: end; margin-bottom: 1rem; }
     .add-form label { display: grid; gap: 0.25rem; font-size: 0.8rem; color: var(--muted); }
     .add-form input {
-      background: #0c1017; border: 1px solid var(--line); color: var(--text);
-      border-radius: 6px; padding: 0.45rem 0.6rem; font-size: 0.9rem;
+      background: var(--panel); border: 1px solid var(--line-strong); color: var(--text);
+      border-radius: 8px; padding: 0.45rem 0.6rem; font-size: 0.9rem; font-family: inherit;
+    }
+    @media (max-width: 980px) {
+      body { grid-template-columns: 1fr; }
+      .sidebar { position: relative; height: auto; }
+      section.metrics { grid-template-columns: 1fr 1fr; }
     }
   </style>
 </head>
 <body>
-  <header>
-    <h1>${esc(title)}</h1>
-    <p class="sub">${esc(subtitle)}</p>
-    <nav>
-      <a href="/dashboard">Dashboard</a>
-      <a href="/dashboard/license">License</a>
-      <a href="/dashboard/security">Security</a>
-      <a href="/dashboard/redaction">Redaction</a>
-      <a href="/v1/health">API health</a>
+  <aside class="sidebar">
+    <a class="brand" href="/dashboard">
+      <div class="brand-mark">OP</div>
+      <div class="brand-name">OpsPilot</div>
+      <span class="brand-env">lab</span>
+    </a>
+    <nav class="side-nav" aria-label="Primary">
+      <div class="side-nav-label">Monitor</div>
+      <a class="${navClass('failures')}" href="/dashboard">Live failures</a>
+      <a class="${navClass('agents')}" href="/dashboard/agents">Agents</a>
+      <details class="side-nav-group${resourcesOpen ? ' is-active' : ''}" ${resourcesOpen ? 'open' : ''}>
+        <summary>
+          <span>Resources</span>
+          <span class="side-nav-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="side-nav-children">
+          <a class="${resourceChildClass('pod')}" href="/dashboard/resources?kind=pod">Pods</a>
+          <a class="${resourceChildClass('deployment')}" href="/dashboard/resources?kind=deployment">Deployments</a>
+          <a class="${resourceChildClass('docker')}" href="/dashboard/resources?kind=docker">Docker</a>
+        </div>
+      </details>
+      <div class="side-nav-label">Configure</div>
+      <a class="${navClass('security')}" href="/dashboard/security">Security</a>
+      <a class="${navClass('redaction')}" href="/dashboard/redaction">Redaction</a>
+      <a class="${navClass('license')}" href="/dashboard/license">License</a>
     </nav>
-  </header>
-  <main>${body}</main>
+    <div class="sidebar-foot">
+      Ops control plane<br />
+      <a href="/v1/health">API health</a>
+    </div>
+  </aside>
+  <div class="shell">
+    <header class="topbar">
+      <div>
+        <h1>${esc(title)}</h1>
+        <p class="sub">${esc(subtitle)}</p>
+      </div>
+      <div class="top-actions">
+        <span class="chip">Env · lab</span>
+      </div>
+    </header>
+    <main>${body}</main>
+  </div>
   ${askAgentWidgetMarkup()}
   ${askAgentWidgetScript()}
   ${refreshScript}
@@ -1782,8 +2598,11 @@ function askAgentWidgetMarkup(): string {
           <button type="button" class="btn primary" id="ask-yes">Yes, apply via Pulse</button>
           <button type="button" class="btn" id="ask-no">No, pick again</button>
         </div>
+        <div class="chat-attach-row" id="ask-attach-row"></div>
         <form class="chat-composer" id="ask-composer" autocomplete="off">
-          <textarea id="ask-input" rows="1" placeholder="Ask what happened, why, or how to fix…"></textarea>
+          <button type="button" class="chat-attach-btn" id="ask-attach-btn" title="Attach screenshot">📎</button>
+          <input type="file" id="ask-attach-file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+          <textarea id="ask-input" rows="1" placeholder="Ask what happened, why, or how to fix… (paste screenshots)"></textarea>
           <button type="submit" class="chat-send" id="ask-input-go" title="Send">Send</button>
         </form>
       </div>
@@ -1801,6 +2620,10 @@ function askAgentWidgetScript(): string {
   var chips = document.getElementById('ask-chips');
   var composer = document.getElementById('ask-composer');
   var inputEl = document.getElementById('ask-input');
+  var attachRow = document.getElementById('ask-attach-row');
+  var attachBtn = document.getElementById('ask-attach-btn');
+  var attachFile = document.getElementById('ask-attach-file');
+  var sendBtn = document.getElementById('ask-input-go');
   var confirmRow = document.getElementById('ask-confirm');
   var yesBtn = document.getElementById('ask-yes');
   var noBtn = document.getElementById('ask-no');
@@ -1816,11 +2639,99 @@ function askAgentWidgetScript(): string {
   var awaitingValue = false;
   var history = [];
   var busy = false;
+  var pendingImages = [];
+  var MAX_IMAGES = 3;
+  var MAX_IMAGE_BYTES = 2 * 1024 * 1024;
   var STORE_KEY = 'pulse-ask-v1';
   var posLeft = null;
   var posTop = null;
   var dragState = null;
   var chatHead = document.querySelector('#ask-chat .chatbox-head');
+
+  function setBusy(on){
+    busy = !!on;
+    if (sendBtn) sendBtn.disabled = busy;
+    if (inputEl) inputEl.disabled = busy;
+    if (attachBtn) attachBtn.disabled = busy;
+  }
+  function renderAttachRow(){
+    if (!attachRow) return;
+    attachRow.innerHTML = '';
+    pendingImages.forEach(function(img, idx){
+      var wrap = document.createElement('div');
+      wrap.className = 'chat-attach-thumb';
+      var im = document.createElement('img');
+      im.src = 'data:' + img.mimeType + ';base64,' + img.data;
+      im.alt = 'attachment';
+      var x = document.createElement('button');
+      x.type = 'button';
+      x.className = 'chat-attach-x';
+      x.title = 'Remove';
+      x.textContent = '×';
+      x.addEventListener('click', function(){
+        pendingImages.splice(idx, 1);
+        renderAttachRow();
+      });
+      wrap.appendChild(im);
+      wrap.appendChild(x);
+      attachRow.appendChild(wrap);
+    });
+  }
+  function clearPendingImages(){
+    pendingImages = [];
+    renderAttachRow();
+  }
+  function fileToImage(file){
+    return new Promise(function(resolve, reject){
+      if (!file || !/^image\\/(png|jpe?g|webp|gif)$/i.test(file.type || '')) {
+        reject(new Error('Unsupported image type'));
+        return;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        reject(new Error('Image too large (max 2MB)'));
+        return;
+      }
+      var reader = new FileReader();
+      reader.onload = function(){
+        var url = String(reader.result || '');
+        var m = /^data:(image\\/[a-z0-9.+-]+);base64,(.+)$/i.exec(url);
+        if (!m) { reject(new Error('Could not read image')); return; }
+        var mime = m[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : m[1].toLowerCase();
+        resolve({ data: m[2], mimeType: mime });
+      };
+      reader.onerror = function(){ reject(new Error('Could not read image')); };
+      reader.readAsDataURL(file);
+    });
+  }
+  async function addImageFiles(fileList){
+    var files = Array.prototype.slice.call(fileList || []);
+    for (var i = 0; i < files.length; i++) {
+      if (pendingImages.length >= MAX_IMAGES) {
+        add('sys', 'Max ' + MAX_IMAGES + ' screenshots per message.');
+        break;
+      }
+      try {
+        var img = await fileToImage(files[i]);
+        pendingImages.push(img);
+      } catch (e) {
+        add('sys', esc(e && e.message ? e.message : 'Could not attach image'));
+      }
+    }
+    renderAttachRow();
+  }
+  function addUserWithImages(text, images){
+    var html = '';
+    if (images && images.length) {
+      html += '<div class="chat-bubble-imgs">';
+      images.forEach(function(img){
+        html += '<img src="data:' + esc(img.mimeType) + ';base64,' + img.data + '" alt="screenshot"/>';
+      });
+      html += '</div>';
+    }
+    if (text) html += esc(text);
+    else if (images && images.length) html += '<em>Screenshot attached</em>';
+    add('user', html);
+  }
 
   function clampPos(left, top){
     var w = widget.offsetWidth || 420;
@@ -2024,12 +2935,13 @@ function askAgentWidgetScript(): string {
     pending = null;
     awaitingValue = false;
     history = [];
-    busy = false;
+    setBusy(false);
+    clearPendingImages();
     hideConfirm();
     clearChips();
     log.innerHTML = '';
     inputEl.value = '';
-    inputEl.placeholder = 'Ask what happened, why, or how to fix…';
+    inputEl.placeholder = 'Ask what happened, why, or how to fix… (paste screenshots)';
     inputEl.style.height = 'auto';
   }
   function closeWidget(){
@@ -2157,12 +3069,24 @@ function askAgentWidgetScript(): string {
   async function talkToAgent(text, flags){
     flags = flags || {};
     if (busy || !incidentId) return;
-    busy = true;
+    var images = Array.isArray(flags.images) ? flags.images.slice(0, MAX_IMAGES) : [];
+    var msg = String(text || '').trim();
+    if (!msg && !images.length) return;
+    if (!msg && images.length) msg = 'Please analyze the attached screenshot(s) for this incident.';
+    setBusy(true);
     if (!flags.hideUser) {
-      history.push({ role: 'user', content: text });
+      addUserWithImages(msg, images);
+      history.push({ role: 'user', content: msg });
     }
     var typing = add('sys', 'PL is working…');
-    if (typing.parentNode) typing.parentNode.classList.add('chat-blink');
+    var typingRow = typing.parentNode;
+    if (typingRow) typingRow.classList.add('chat-blink');
+    var typingStarted = Date.now();
+    var typingTimer = setInterval(function(){
+      if (!typing || !typing.isConnected) return;
+      var sec = Math.round((Date.now() - typingStarted) / 1000);
+      typing.textContent = 'PL is working… ' + sec + 's';
+    }, 1000);
     var thinkBox = document.createElement('div');
     thinkBox.className = 'ask-think';
     thinkBox.hidden = true;
@@ -2176,8 +3100,24 @@ function askAgentWidgetScript(): string {
     var thinkText = '';
     var toolRows = {};
 
+    function clearTyping(){
+      if (typingTimer) { clearInterval(typingTimer); typingTimer = null; }
+      if (typingRow) {
+        typingRow.classList.remove('chat-blink');
+        if (typingRow.parentNode) typingRow.remove();
+      } else if (typing && typing.parentNode) {
+        typing.parentNode.classList.remove('chat-blink');
+        typing.parentNode.remove();
+      }
+      // Sweep any leftover blinking status rows from this chat.
+      var leftover = log.querySelectorAll('.chat-row.sys.chat-blink');
+      for (var li = 0; li < leftover.length; li++) leftover[li].remove();
+      typing = null;
+      typingRow = null;
+    }
     function showThink(){
       thinkBox.hidden = false;
+      clearTyping();
       log.scrollTop = log.scrollHeight;
     }
     function onTool(name, status, callId){
@@ -2208,13 +3148,15 @@ function askAgentWidgetScript(): string {
     }
 
     try {
+      var payload = { message: msg, history: history };
+      if (images.length) payload.images = images;
       var res = await fetch('/dashboard/incidents/' + encodeURIComponent(incidentId) + '/ask-agent/chat-stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
-        body: JSON.stringify({ message: text, history: history }),
+        body: JSON.stringify(payload),
       });
       if (!res.ok || !res.body) {
-        typing.parentNode && typing.parentNode.remove();
+        clearTyping();
         thinkBox.remove();
         add('bot', 'Could not start Cursor stream (' + res.status + ').');
         return;
@@ -2251,7 +3193,7 @@ function askAgentWidgetScript(): string {
           else if (ev.type === 'error') errMsg = ev.message || 'Stream error';
         }
       }
-      typing.parentNode && typing.parentNode.remove();
+      clearTyping();
       if (errMsg) {
         if (!thinkText && !Object.keys(toolRows).length) thinkBox.remove();
         add('bot', esc(errMsg));
@@ -2259,18 +3201,21 @@ function askAgentWidgetScript(): string {
       }
       if (!donePayload || !donePayload.reply) {
         if (!thinkText && !Object.keys(toolRows).length) thinkBox.remove();
-        add('bot', 'Cursor + OpsPilot MCP did not return a reply.');
+        add('bot', 'Cursor did not return a reply.');
         return;
       }
       var reply = donePayload.reply || '';
       history.push({ role: 'assistant', content: reply });
       var bubble = add('bot', '');
       await typeReply(bubble, reply);
-      if (donePayload.source === 'cursor-mcp' || donePayload.source === 'openai') {
+      if (donePayload.source === 'ai-sdk' || donePayload.source === 'cursor-mcp' || donePayload.source === 'cursor' || donePayload.source === 'openai') {
         var via = document.createElement('div');
         via.className = 'ask-via';
         via.textContent =
-          donePayload.source === 'cursor-mcp' ? 'Cursor · OpsPilot MCP' : 'OpenAI';
+          donePayload.source === 'ai-sdk' ? 'AI SDK · OpenAI'
+          : donePayload.source === 'cursor-mcp' ? 'Cursor · OpsPilot MCP'
+          : donePayload.source === 'cursor' ? 'Cursor'
+          : 'OpenAI';
         bubble.appendChild(via);
       }
       if (donePayload.options && donePayload.options.length) {
@@ -2279,11 +3224,12 @@ function askAgentWidgetScript(): string {
       }
       if (donePayload.propose && donePayload.propose.optionId) applyPropose(donePayload.propose);
     } catch (e) {
-      typing.parentNode && typing.parentNode.remove();
+      clearTyping();
       thinkBox.remove();
       add('bot', 'Network error talking to Cursor. Ask again, or try later.');
     } finally {
-      busy = false;
+      clearTyping();
+      setBusy(false);
       persist();
     }
   }
@@ -2311,22 +3257,27 @@ function askAgentWidgetScript(): string {
 
   function afterInput(){
     var v = (inputEl.value || '').trim();
-    if (!v || busy) return;
+    var imgs = pendingImages.slice(0, MAX_IMAGES);
+    if ((!v && !imgs.length) || busy) return;
     inputEl.value = '';
     inputEl.style.height = 'auto';
-    add('user', esc(v));
-    history.push({ role: 'user', content: v });
+    clearPendingImages();
     if (pending && awaitingValue) {
+      if (!v) return;
+      add('user', esc(v));
+      history.push({ role: 'user', content: v });
       pending.userInput = v;
       awaitingValue = false;
-      inputEl.placeholder = 'Ask what happened, why, or how to fix…';
+      inputEl.placeholder = 'Ask what happened, why, or how to fix… (paste screenshots)';
       add('bot', 'Plan: ' + esc(pending.detail) + ' → <code>' + esc(v) + '</code><br/><strong>Apply this via Pulse?</strong>');
       confirmRow.hidden = false;
       persist();
       return;
     }
     hideConfirm();
-    talkToAgent(v, { hideUser: true });
+    addUserWithImages(v || (imgs.length ? 'Screenshot attached' : ''), imgs);
+    history.push({ role: 'user', content: v || 'Please analyze the attached screenshot(s) for this incident.' });
+    talkToAgent(v, { hideUser: true, images: imgs });
   }
 
   async function applyNow(){
@@ -2412,6 +3363,27 @@ function askAgentWidgetScript(): string {
     inputEl.style.height = 'auto';
     inputEl.style.height = Math.min(inputEl.scrollHeight, 120) + 'px';
   });
+  inputEl.addEventListener('paste', function(ev){
+    var items = ev.clipboardData && ev.clipboardData.items;
+    if (!items || !items.length) return;
+    var files = [];
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].type && items[i].type.indexOf('image/') === 0) {
+        var f = items[i].getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (!files.length) return;
+    ev.preventDefault();
+    addImageFiles(files);
+  });
+  if (attachBtn && attachFile) {
+    attachBtn.addEventListener('click', function(){ attachFile.click(); });
+    attachFile.addEventListener('change', function(){
+      addImageFiles(attachFile.files);
+      attachFile.value = '';
+    });
+  }
   yesBtn.addEventListener('click', applyNow);
   noBtn.addEventListener('click', function(){
     hideConfirm();
@@ -2508,6 +3480,79 @@ function applyStatusPollScript(incidentId: string): string {
 </script>`;
 }
 
+function terminalPageScript(queryString: string): string {
+  return `<script>
+(function(){
+  var q = ${JSON.stringify(queryString)};
+  var statusEl = document.getElementById('term-status');
+  var host = document.getElementById('term');
+  var reconnectBtn = document.getElementById('term-reconnect');
+  if (!host || typeof Terminal === 'undefined') {
+    if (statusEl) statusEl.textContent = 'Failed to load xterm.js';
+    return;
+  }
+  var term = new Terminal({
+    cursorBlink: true,
+    fontSize: 13,
+    fontFamily: 'JetBrains Mono, ui-monospace, Menlo, monospace',
+    theme: {
+      background: '#0c1017',
+      foreground: '#e7ecf3',
+      cursor: '#1aa392',
+      selectionBackground: '#243447'
+    }
+  });
+  var fit = (typeof FitAddon !== 'undefined' && FitAddon.FitAddon)
+    ? new FitAddon.FitAddon()
+    : (window.FitAddon ? new window.FitAddon.FitAddon() : null);
+  if (fit) term.loadAddon(fit);
+  term.open(host);
+  function doFit(){
+    try { if (fit) fit.fit(); } catch (e) {}
+  }
+  doFit();
+  window.addEventListener('resize', doFit);
+
+  var ws = null;
+  function setStatus(s){ if (statusEl) statusEl.textContent = s; }
+  function connect(){
+    if (ws) { try { ws.close(); } catch (e) {} }
+    var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    var cols = term.cols || 100;
+    var rows = term.rows || 30;
+    var url = proto + '//' + location.host + '/dashboard/terminal/ws?' + q +
+      '&cols=' + cols + '&rows=' + rows;
+    setStatus('Connecting…');
+    ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = function(){
+      setStatus('Connected — full mutate lab session');
+      doFit();
+      try {
+        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+      } catch (e) {}
+    };
+    ws.onclose = function(){ setStatus('Disconnected'); };
+    ws.onerror = function(){ setStatus('Connection error'); };
+    ws.onmessage = function(ev){
+      if (typeof ev.data === 'string') term.write(ev.data);
+      else term.write(new Uint8Array(ev.data));
+    };
+  }
+  term.onData(function(data){
+    if (ws && ws.readyState === 1) ws.send(data);
+  });
+  term.onResize(function(size){
+    if (ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: 'resize', cols: size.cols, rows: size.rows }));
+    }
+  });
+  if (reconnectBtn) reconnectBtn.addEventListener('click', connect);
+  connect();
+})();
+</script>`;
+}
+
 function liveMonitorScript(opts: {
   mode: 'agent' | 'agent-containers' | 'pod';
   agentId: string;
@@ -2570,6 +3615,8 @@ function liveMonitorScript(opts: {
           if (!row) {
             var tr = document.createElement('tr');
             tr.setAttribute('data-container-key', key);
+            var cterm = '/dashboard/agents/' + encodeURIComponent(cfg.agentId) +
+              '/terminal?mode=container&name=' + encodeURIComponent(key);
             tr.innerHTML =
               '<td><code>' + esc(key) + '</code></td>' +
               '<td data-f="service">' + esc(c.service || '—') + '</td>' +
@@ -2577,7 +3624,8 @@ function liveMonitorScript(opts: {
               '<td data-f="health">' + esc(c.health || '—') + '</td>' +
               '<td data-f="restarts">' + esc(c.restarts == null ? 0 : c.restarts) + '</td>' +
               '<td data-f="image"><code>' + esc(c.image || '—') + '</code></td>' +
-              '<td data-f="age">' + esc(c.age || '—') + '</td>';
+              '<td data-f="age">' + esc(c.age || '—') + '</td>' +
+              '<td data-f="term"><a class="btn primary" href="' + cterm + '">Terminal</a></td>';
             ctbody.appendChild(tr);
             return;
           }
@@ -2610,6 +3658,9 @@ function liveMonitorScript(opts: {
             tr.setAttribute('data-pod-key', key);
             var href = '/dashboard/agents/' + encodeURIComponent(cfg.agentId) + '/pods/' +
               encodeURIComponent(p.namespace || '') + '/' + encodeURIComponent(p.name || '');
+            var pterm = '/dashboard/agents/' + encodeURIComponent(cfg.agentId) +
+              '/terminal?mode=pod&namespace=' + encodeURIComponent(p.namespace || '') +
+              '&name=' + encodeURIComponent(p.name || '');
             tr.innerHTML =
               '<td>' + esc(p.namespace || '—') + '</td>' +
               '<td><a href="' + href + '"><code>' + esc(p.name || '—') + '</code></a></td>' +
@@ -2618,7 +3669,8 @@ function liveMonitorScript(opts: {
               '<td data-f="restarts">' + esc(p.restarts == null ? 0 : p.restarts) + '</td>' +
               '<td data-f="cpu">' + esc(p.cpu || '—') + '</td>' +
               '<td data-f="memory">' + esc(p.memory || '—') + '</td>' +
-              '<td data-f="age">' + esc(p.age || '—') + '</td>';
+              '<td data-f="age">' + esc(p.age || '—') + '</td>' +
+              '<td data-f="term"><a class="btn primary" href="' + pterm + '">Terminal</a></td>';
             tbody.appendChild(tr);
             return;
           }
@@ -2759,11 +3811,27 @@ function renderDashboardIncidentRows(
         <td class="fix">${fix ? esc(fix) : '<span class="muted">—</span>'}</td>
         <td><code>${esc(g.resource)}</code></td>
         <td>${incidentLocationCell(g)}</td>
-        <td>${esc(g.clusterName)}</td>
+        <td>${incidentAgentLabel(i)}</td>
         <td><a href="/dashboard/incidents/${esc(i.id)}">${hasSnap ? 'Snapshot' : 'Detail'}</a></td>
       </tr>`;
     })
     .join('');
+}
+
+function incidentAgentLabel(i: {
+  agent: { id?: string; hostname?: string; clusterName: string };
+}): string {
+  const host = (i.agent.hostname || '').trim();
+  const cluster = (i.agent.clusterName || '').trim();
+  const label = host || cluster || 'unknown';
+  const title = [host && `host ${host}`, cluster && `cluster ${cluster}`]
+    .filter(Boolean)
+    .join(' · ');
+  const inner = `<span class="agent-label" title="${esc(title || label)}">${esc(label)}</span>`;
+  if (i.agent.id) {
+    return `<a class="agent-label-link" href="/dashboard/agents/${esc(i.agent.id)}">${inner}</a>`;
+  }
+  return inner;
 }
 
 function agentMode(agent: { labels?: unknown }): 'docker-host' | 'kubernetes' {

@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpsPilot — Presentation</title>
+  <style>
+    :root {
+      --bg: #0f171c;
+      --panel: #172228;
+      --text: #e8eef2;
+      --muted: #8fa3b0;
+      --accent: #1f8a70;
+      --accent-soft: #1a3d36;
+      --line: #2a3a44;
+      --warn: #c9852a;
+      --crit: #c44b4b;
+      --ok: #3d9b6a;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    }
+    .deck { height: 100%; position: relative; overflow: hidden; }
+    .slide {
+      display: none;
+      height: 100%;
+      padding: 4.5rem 6rem 5rem;
+      flex-direction: column;
+      justify-content: center;
+      gap: 1.25rem;
+      background:
+        radial-gradient(900px 500px at 10% -10%, #1a3d36 0%, transparent 55%),
+        radial-gradient(700px 400px at 100% 100%, #1a2830 0%, transparent 50%),
+        var(--bg);
+    }
+    .slide.active { display: flex; }
+    .eyebrow {
+      font-size: 0.85rem; letter-spacing: 0.14em; text-transform: uppercase;
+      color: var(--accent); font-weight: 700;
+    }
+    h1 {
+      font-size: clamp(2.4rem, 5vw, 3.6rem);
+      line-height: 1.1; margin: 0; font-weight: 750;
+      max-width: 16ch;
+    }
+    h2 {
+      font-size: clamp(1.8rem, 3.5vw, 2.6rem);
+      margin: 0; font-weight: 700; line-height: 1.15;
+    }
+    .lede {
+      font-size: 1.25rem; color: var(--muted); max-width: 42rem; line-height: 1.5;
+      margin: 0;
+    }
+    ul {
+      margin: 0; padding-left: 1.2rem;
+      font-size: 1.2rem; line-height: 1.55; max-width: 44rem;
+    }
+    li { margin: 0.45rem 0; }
+    li strong { color: #fff; font-weight: 650; }
+    .grid {
+      display: grid; gap: 1rem;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      margin-top: 0.5rem;
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--line);
+      border-radius: 14px; padding: 1.1rem 1.2rem;
+    }
+    .card h3 {
+      margin: 0 0 0.4rem; font-size: 1.05rem; color: #fff;
+    }
+    .card p, .card li {
+      margin: 0; color: var(--muted); font-size: 0.98rem; line-height: 1.45;
+    }
+    .card ul { padding-left: 1rem; font-size: 0.98rem; }
+    .brand {
+      font-size: 1rem; font-weight: 800; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--accent);
+    }
+    .footer {
+      position: fixed; left: 0; right: 0; bottom: 0;
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 0.85rem 1.5rem;
+      background: rgba(15, 23, 28, 0.85);
+      border-top: 1px solid var(--line);
+      font-size: 0.82rem; color: var(--muted);
+      backdrop-filter: blur(8px);
+    }
+    .footer .hint kbd {
+      background: var(--panel); border: 1px solid var(--line);
+      border-radius: 6px; padding: 0.1rem 0.4rem; font-size: 0.75rem;
+    }
+    .flow {
+      display: flex; flex-wrap: wrap; gap: 0.7rem; align-items: center;
+      margin-top: 0.5rem;
+    }
+    .flow .box {
+      background: var(--panel); border: 1px solid var(--line);
+      border-radius: 12px; padding: 0.9rem 1.1rem; font-weight: 650;
+    }
+    .flow .arrow { color: var(--accent); font-weight: 800; font-size: 1.2rem; }
+    .table {
+      width: 100%; max-width: 52rem; border-collapse: collapse;
+      font-size: 1.05rem;
+    }
+    .table th, .table td {
+      text-align: left; padding: 0.7rem 0.85rem;
+      border-bottom: 1px solid var(--line);
+    }
+    .table th { color: var(--muted); font-weight: 600; font-size: 0.85rem; }
+    .badge {
+      display: inline-block; border-radius: 999px; padding: 0.15rem 0.55rem;
+      font-size: 0.78rem; font-weight: 700;
+    }
+    .badge.ok { background: rgba(61,155,106,0.2); color: #7dcea0; }
+    .badge.warn { background: rgba(201,133,42,0.2); color: #e0b56a; }
+    .two {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 1.25rem;
+      max-width: 56rem;
+    }
+    @media (max-width: 900px) {
+      .slide { padding: 3rem 1.5rem 4.5rem; }
+      .two { grid-template-columns: 1fr; }
+      h1 { max-width: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="deck" id="deck">
+
+    <section class="slide active">
+      <div class="brand">OpsPilot</div>
+      <h1>AI-assisted ops for Kubernetes &amp; Docker</h1>
+      <p class="lede">Detect incidents, explain failures, and apply safe remediations — without giving a blind AI the keys to your cluster.</p>
+      <p class="lede" style="font-size:1rem;margin-top:1rem">Presentation deck · Lab / MVP</p>
+    </section>
+
+    <section class="slide">
+      <p class="eyebrow">The problem</p>
+      <h2>Ops noise is expensive</h2>
+      <ul>
+        <li><strong>CrashLoop / OOM / ImagePull</strong> flood Slack and dashboards</li>
+        <li>Engineers spend time correlating pods, events, and logs by hand</li>
+        <li>Full cluster write access for AI tools is a <strong>security non-starter</strong></li>
+        <li>Fixes are often simple knobs — memory, image, restart, scale — but slow to apply safely</li>
+      </ul>
+    </section>
+
+    <section class="slide">
+      <p class="eyebrow">The product</p>
+      <h2>OpsPilot in one line</h2>
+      <p class="lede">A <strong>read-only in-cluster agent</strong> ships redacted incidents to SaaS. The dashboard + <strong>Pulse</strong> explain what failed and queue <strong>allowlisted</strong> fixes you confirm.</p>
+      <div class="grid" style="margin-top:1rem">
+        <div class="card"><h3>See</h3><p>Live failures, resources, agents</p></div>
+        <div class="card"><h3>Ask</h3><p>Pulse chat with evidence + screenshots</p></div>
+        <div class="card"><h3>Fix</h3><p>Confirm → agent applies safe actions</p></div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <p class="eyebrow">Architecture</p>
+      <h2>Two repos, clear trust boundary</h2>
+      <div class="flow">
+        <div class="box">Customer cluster / Docker host<br><span style="color:var(--muted);font-weight:500;font-size:0.9rem">opspilot-agent (read-only)</span></div>
+        <div class="arrow">→ HTTPS →</div>
+        <div class="box">OpsPilot SaaS<br><span style="color:var(--muted);font-weight:500;font-size:0.9rem">opspilot-api + dashboard</span></div>
+        <div class="arrow">→</div>
+        <div class="box">Pulse<br><span style="color:var(--muted);font-weight:500;font-size:0.9rem">AI suggest + confirm apply</span></div>
+      </div>
+      <ul style="margin-top:1.2rem;font-size:1.05rem">
+        <li>Agent: outbound only, no inbound ports, no Secrets access</li>
+        <li>API: register, heartbeat, events, incidents, licensing, redaction</li>
+        <li>Dashboard: Live, Resources, Agents, Terminal (lab), Ask Pulse</li>
+      </ul>
+    </section>
+
+    <section class="slide">
+      <p class="eyebrow">Agent</p>
+      <h2>Collect safely at the source</h2>
+      <div class="two">
+        <div class="card">
+          <h3>Modes</h3>
+          <ul>
+            <li><strong>Kubernetes</strong> — in-cluster Helm</li>
+            <li><strong>Docker host</strong> — Mac/VM watch filter</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Hard limits (v1)</h3>
+          <ul>
+            <li>No shell / kubectl mutate</li>
+            <li>No Secrets read</li>
+            <li>No inbound listeners</li>
+            <li>Redacted structured events only</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <p class="eyebrow">Dashboard</p>
+      <h2>What operators see</h2>
+      <div class="grid">
+        <div class="card"><h3>Live</h3><p>Grouped failure incidents with severity and AI suggestions</p></div>
+        <div class="card"><h3>Resources</h3><p>Full inventory from agent heartbeats — not failures only</p></div>
+        <div class="card"><h3>Agents</h3><p>Cluster / host status, revoke, live detail</p></div>
+        <div class="card"><h3>Ask Pulse</h3><p>Chat with live kubectl snapshot + optional screenshots</p></div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <p class="eyebrow">Pulse</p>
+      <h2>Ask → understand → apply</h2>
+      <ul>
+        <li>Opens on an incident with fresh <strong>LiveNow</strong> pod status</li>
+        <li>Explains failure from evidence (and screenshots if pasted)</li>
+        <li>Offers chips only for allowlisted actions</li>
+        <li>Nothing mutates until the operator clicks <strong>Yes, apply via Pulse</strong></li>
+      </ul>
+    </section>
+
+    <section class="slide">
+      <p class="eyebrow">Remediations</p>
+      <h2>What Pulse can apply today</h2>
+      <table class="table">
+        <thead>
+          <tr><th>Action</th><th>Typical error</th><th>Notes</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>set_memory</strong></td><td>OOMKilled / exit 137</td><td>Raise limit/request</td></tr>
+          <tr><td><strong>set_image</strong></td><td>ImagePullBackOff</td><td>Fix tag / image ref</td></tr>
+          <tr><td><strong>restart</strong></td><td>Stuck rollout</td><td>Weak for real app bugs</td></tr>
+          <tr><td><strong>scale</strong></td><td>Capacity / replicas</td><td>0–50 replicas</td></tr>
+        </tbody>
+      </table>
+      <p class="lede" style="font-size:1rem;margin-top:1rem">CrashLoop from bad code/config is explained — not “magically fixed” by restart alone.</p>
+    </section>
+
+    <section class="slide">
+      <p class="eyebrow">Security</p>
+      <h2>Designed for security review</h2>
+      <div class="grid">
+        <div class="card"><h3>Read-only agent</h3><p>RBAC watch only; no create/update/delete in customer cluster by default</p></div>
+        <div class="card"><h3>Redaction</h3><p>Tokens, passwords, JWTs, connection strings scrubbed before SaaS</p></div>
+        <div class="card"><h3>Revoke</h3><p>Rotate agent token instantly from dashboard</p></div>
+        <div class="card"><h3>Confirm-to-apply</h3><p>Human gate before every mutate; allowlist only</p></div>
+      </div>
+    </section>
+
+    <section class="slide">
+      <p class="eyebrow">Lab demo</p>
+      <h2>Suggested 5-minute flow</h2>
+      <ul>
+        <li>Show <strong>Live</strong> incidents from kind / Docker Desktop lab</li>
+        <li>Open a failing pod → <strong>Ask Pulse</strong></li>
+        <li>Paste a screenshot or ask “is it healthy now?” (LiveNow)</li>
+        <li>Apply <strong>set_memory</strong> or <strong>set_image</strong> with confirm</li>
+        <li>Optional: lab terminal badge <span class="badge warn">lab · full mutate</span> vs production agent read-only</li>
+      </ul>
+    </section>
+
+    <section class="slide">
+      <p class="eyebrow">Repos</p>
+      <h2>Open source on GitHub</h2>
+      <ul>
+        <li><strong>Agent</strong> — github.com/hakim9202/opspilot-agent</li>
+        <li><strong>API / dashboard</strong> — github.com/hakim9202/opspilot-api</li>
+      </ul>
+      <p class="lede" style="margin-top:1rem">Both public. Contributions via fork + pull request.</p>
+    </section>
+
+    <section class="slide">
+      <div class="brand">OpsPilot</div>
+      <h1>Questions?</h1>
+      <p class="lede">Detect with a read-only agent. Decide with Pulse. Apply only what you confirm.</p>
+    </section>
+
+  </div>
+
+  <div class="footer">
+    <span>OpsPilot</span>
+    <span class="hint">Nav: <kbd>→</kbd> <kbd>←</kbd> <kbd>Space</kbd> · click edges</span>
+    <span id="counter">1 / 1</span>
+  </div>
+
+  <script>
+    (function () {
+      var slides = Array.prototype.slice.call(document.querySelectorAll('.slide'));
+      var i = 0;
+      var counter = document.getElementById('counter');
+      function show(n) {
+        i = Math.max(0, Math.min(slides.length - 1, n));
+        slides.forEach(function (s, idx) {
+          s.classList.toggle('active', idx === i);
+        });
+        counter.textContent = (i + 1) + ' / ' + slides.length;
+      }
+      function next() { show(i + 1); }
+      function prev() { show(i - 1); }
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') {
+          e.preventDefault(); next();
+        } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+          e.preventDefault(); prev();
+        } else if (e.key === 'Home') { show(0); }
+        else if (e.key === 'End') { show(slides.length - 1); }
+      });
+      document.getElementById('deck').addEventListener('click', function (e) {
+        var x = e.clientX / window.innerWidth;
+        if (x > 0.66) next();
+        else if (x < 0.33) prev();
+      });
+      show(0);
+    })();
+  </script>
+</body>
+</html>

@@ -17,7 +17,11 @@ export type IncidentLike = {
   suggestedFix?: string | null;
   snapshot?: unknown;
   metadata?: unknown;
-  agent: { clusterName: string };
+  agent: {
+    clusterName: string;
+    id?: string;
+    hostname?: string;
+  };
 };
 
 export type IncidentGroup = {

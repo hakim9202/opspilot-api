@@ -343,7 +343,12 @@ export type AskChatPropose = {
   userInput?: string;
 };
 
-export type AskChatSource = 'cursor-mcp' | 'openai' | 'evidence';
+export type AskChatSource =
+  | 'ai-sdk'
+  | 'cursor-mcp'
+  | 'cursor'
+  | 'openai'
+  | 'evidence';
 
 export type AskChatResult = {
   reply: string;

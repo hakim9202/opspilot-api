@@ -76,6 +76,94 @@ export class IncidentsService {
     });
   }
 
+  /**
+   * Latest incident for a pod, or a non-failure PodCheck row so Ask Pulse
+   * can open from inventory even when the pod is healthy.
+   */
+  async ensurePulseIncidentForPod(
+    agentId: string,
+    namespace: string,
+    podName: string,
+  ) {
+    const ns = namespace.trim();
+    const name = podName.trim();
+    if (!agentId || !ns || !name) {
+      throw new BadRequestException('agentId, namespace, and pod name are required');
+    }
+    const existing = await this.listForPod(agentId, ns, name, 1);
+    if (existing[0]) return existing[0];
+    const deploy = inferDeploymentFromPodName(name);
+    return this.prisma.incident.create({
+      data: {
+        agentId,
+        type: 'PodCheck',
+        severity: 'info',
+        title: `Pod ${ns}/${name}`,
+        message: deploy
+          ? `Inventory check for pod ${name} (deployment ${deploy}).`
+          : `Inventory check for pod ${name}.`,
+        namespace: ns,
+        resource: `pod/${name}`,
+        reason: 'inventory',
+        occurredAt: new Date(),
+        metadata: deploy ? { deployment: deploy } : undefined,
+      },
+      select: { id: true },
+    });
+  }
+
+  /**
+   * Latest incident for a Docker container, or a non-failure ContainerCheck
+   * so Ask Pulse can open from inventory even when the container is healthy.
+   */
+  async ensurePulseIncidentForContainer(
+    agentId: string,
+    containerName: string,
+    context: {
+      host?: string;
+      service?: string;
+      image?: string;
+      status?: string;
+    } = {},
+  ) {
+    const name = containerName.trim();
+    if (!agentId || !name) {
+      throw new BadRequestException('agentId and container name are required');
+    }
+    const existing = await this.prisma.incident.findFirst({
+      where: { agentId, resource: `container/${name}` },
+      orderBy: { occurredAt: 'desc' },
+      select: { id: true },
+    });
+    if (existing) return existing;
+    const host = (context.host || '').trim();
+    const service = (context.service || '').trim() || name;
+    const image = (context.image || '').trim();
+    const status = (context.status || '').trim();
+    return this.prisma.incident.create({
+      data: {
+        agentId,
+        type: 'ContainerCheck',
+        severity: 'info',
+        title: `Container ${name}`,
+        message: status
+          ? `Inventory check for container ${name} (${status}).`
+          : `Inventory check for container ${name}.`,
+        resource: `container/${name}`,
+        reason: 'inventory',
+        occurredAt: new Date(),
+        metadata: {
+          source: 'docker',
+          host: host || '—',
+          service,
+          ...(image ? { image } : {}),
+          ...(status ? { status } : {}),
+        },
+      },
+      select: { id: true },
+    });
+  }
+
   async getById(id: string) {
     const row = await this.prisma.incident.findUnique({
       where: { id },

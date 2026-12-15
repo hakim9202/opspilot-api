@@ -183,9 +183,7 @@ export class DashboardController {
   @Header('Content-Type', 'text/html; charset=utf-8')
   async resourcesPage(@Query('kind') kindParam?: string) {
     const kind: ResourceNavKind =
-      kindParam === 'deployment' || kindParam === 'docker' || kindParam === 'pod'
-        ? kindParam
-        : 'pod';
+      kindParam === 'docker' || kindParam === 'pod' ? kindParam : 'pod';
 
     const agents = await this.agentsService.listAgents();
     const inventoryAgents = agents.filter((a) => a.status !== 'revoked');
@@ -217,21 +215,8 @@ export class DashboardController {
       image: string;
       age: string;
     };
-    type DeployRow = {
-      agentId: string;
-      hostname: string;
-      clusterName: string;
-      agentStatus: string;
-      namespace: string;
-      name: string;
-      pods: number;
-      readyPods: number;
-      statuses: string[];
-    };
-
     const pods: PodRow[] = [];
     const containers: ContainerRow[] = [];
-    const deployMap = new Map<string, DeployRow>();
 
     for (const a of inventoryAgents) {
       const isDocker = agentMode(a) === 'docker-host';
@@ -263,34 +248,6 @@ export class DashboardController {
             memory: p.memory || '—',
             age: p.age || '—',
           });
-          const deploy = inferDeploymentFromPodName(name);
-          if (deploy) {
-            const key = `${a.id}|${ns}|${deploy}`;
-            const existing = deployMap.get(key);
-            const readyN =
-              typeof p.ready === 'string' && p.ready.includes('/')
-                ? Number(p.ready.split('/')[0]) || 0
-                : /running/i.test(p.status || '')
-                  ? 1
-                  : 0;
-            if (existing) {
-              existing.pods += 1;
-              existing.readyPods += readyN > 0 ? 1 : 0;
-              if (p.status) existing.statuses.push(p.status);
-            } else {
-              deployMap.set(key, {
-                agentId: a.id,
-                hostname: a.hostname,
-                clusterName: a.clusterName,
-                agentStatus: a.status,
-                namespace: ns,
-                name: deploy,
-                pods: 1,
-                readyPods: readyN > 0 ? 1 : 0,
-                statuses: p.status ? [p.status] : [],
-              });
-            }
-          }
         }
       }
       if (isDocker && Array.isArray(a.containerInventory)) {
@@ -322,11 +279,6 @@ export class DashboardController {
       }
     }
 
-    const deployments = [...deployMap.values()].sort((x, y) =>
-      `${x.clusterName}:${x.namespace}/${x.name}`.localeCompare(
-        `${y.clusterName}:${y.namespace}/${y.name}`,
-      ),
-    );
     pods.sort((x, y) =>
       `${x.clusterName}:${x.namespace}/${x.name}`.localeCompare(
         `${y.clusterName}:${y.namespace}/${y.name}`,
@@ -336,16 +288,11 @@ export class DashboardController {
       `${x.clusterName}:${x.name}`.localeCompare(`${y.clusterName}:${y.name}`),
     );
 
-    const kindTabs = (['pod', 'deployment', 'docker'] as ResourceNavKind[])
+    const kindTabs = (['pod', 'docker'] as const)
       .map((id) => {
-        const count =
-          id === 'pod'
-            ? pods.length
-            : id === 'deployment'
-              ? deployments.length
-              : containers.length;
+        const count = id === 'pod' ? pods.length : containers.length;
         const cls = kind === id ? 'tab active' : 'tab';
-        return `<a class="${cls}" href="/dashboard/resources?kind=${id}">${esc(categoryTabLabel(id === 'pod' ? 'pod' : id === 'deployment' ? 'deployment' : 'docker'))} <span class="tab-count">${count}</span></a>`;
+        return `<a class="${cls}" href="/dashboard/resources?kind=${id}">${esc(categoryTabLabel(id))} <span class="tab-count">${count}</span></a>`;
       })
       .join('');
 
@@ -376,42 +323,10 @@ export class DashboardController {
               <td>${esc(p.cpu)}</td>
               <td>${esc(p.memory)}</td>
               <td>${esc(p.age)}</td>
-              <td><a class="btn primary" href="${term}">Terminal</a></td>
-            </tr>`;
-          })
-          .join('')}</tbody></table>`
-        : '';
-    } else if (kind === 'deployment') {
-      title = 'Deployments';
-      subtitle =
-        'Inferred from pod inventory (ReplicaSet-managed pods) · all workloads, not only failures';
-      empty =
-        'No deployments inferred yet. Needs kubernetes agents reporting pods.';
-      table = deployments.length
-        ? `<table>
-        <thead><tr><th>Agent</th><th>Cluster</th><th>Namespace</th><th>Deployment</th><th>Pods</th><th>Ready</th><th>Statuses</th><th></th></tr></thead>
-        <tbody>${deployments
-          .map((d) => {
-            const agentHref = `/dashboard/agents/${esc(d.agentId)}`;
-            const statusSummary = [...new Set(d.statuses)].join(', ') || '—';
-            const worst = d.statuses.find((s) =>
-              /CrashLoop|ImagePull|Error|Failed|OOM/i.test(s),
-            )
-              ? 'crit'
-              : d.statuses.some((s) => /Pending|ContainerCreating/i.test(s))
-                ? 'warn'
-                : d.readyPods >= d.pods && d.pods > 0
-                  ? 'ok'
-                  : 'off';
-            return `<tr>
-              <td><a class="agent-label-link" href="${agentHref}"><span class="agent-label">${esc(d.hostname)}</span></a></td>
-              <td>${esc(d.clusterName)}</td>
-              <td>${esc(d.namespace || '—')}</td>
-              <td><code>${esc(d.name)}</code></td>
-              <td>${esc(d.pods)}</td>
-              <td>${esc(d.readyPods)}/${esc(d.pods)}</td>
-              <td><span class="badge ${worst}">${esc(statusSummary)}</span></td>
-              <td><a class="btn" href="${agentHref}">Open agent</a></td>
+              <td style="white-space:nowrap">
+                <button type="button" class="btn js-ask-pod" data-agent-id="${esc(p.agentId)}" data-namespace="${esc(p.namespace)}" data-pod="${esc(p.name)}">Ask Pulse</button>
+                <a class="btn primary" href="${term}">Terminal</a>
+              </td>
             </tr>`;
           })
           .join('')}</tbody></table>`
@@ -438,7 +353,10 @@ export class DashboardController {
               <td>${esc(c.restarts)}</td>
               <td><code>${esc(c.image)}</code></td>
               <td>${esc(c.age)}</td>
-              <td><a class="btn primary" href="${term}">Terminal</a></td>
+              <td style="white-space:nowrap">
+                <button type="button" class="btn js-ask-container" data-agent-id="${esc(c.agentId)}" data-name="${esc(c.name)}" data-host="${esc(c.clusterName)}" data-service="${esc(c.service === '—' ? '' : c.service)}" data-image="${esc(c.image === '—' ? '' : c.image)}" data-status="${esc(c.status === '—' ? '' : c.status)}">Ask Pulse</button>
+                <a class="btn primary" href="${term}">Terminal</a>
+              </td>
             </tr>`;
           })
           .join('')}</tbody></table>`
@@ -457,6 +375,49 @@ export class DashboardController {
     </section>`,
       { nav: 'resources', resourceKind: kind },
     );
+  }
+
+  /** Open Ask Pulse for any inventory pod (reuses latest incident, or creates a PodCheck). */
+  @Get('resources/ask-pod')
+  async askPod(
+    @Query('agentId') agentId?: string,
+    @Query('namespace') namespace?: string,
+    @Query('name') name?: string,
+  ) {
+    try {
+      const row = await this.incidentsService.ensurePulseIncidentForPod(
+        agentId || '',
+        namespace || '',
+        name || '',
+      );
+      return { ok: true, incidentId: row.id };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: msg.slice(0, 200) };
+    }
+  }
+
+  /** Open Ask Pulse for any inventory container (reuses latest incident, or creates a ContainerCheck). */
+  @Get('resources/ask-container')
+  async askContainer(
+    @Query('agentId') agentId?: string,
+    @Query('name') name?: string,
+    @Query('host') host?: string,
+    @Query('service') service?: string,
+    @Query('image') image?: string,
+    @Query('status') status?: string,
+  ) {
+    try {
+      const row = await this.incidentsService.ensurePulseIncidentForContainer(
+        agentId || '',
+        name || '',
+        { host, service, image, status },
+      );
+      return { ok: true, incidentId: row.id };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: msg.slice(0, 200) };
+    }
   }
 
   @Get('incidents/:id/auto-fix')
@@ -2533,7 +2494,6 @@ function layout(
         </summary>
         <div class="side-nav-children">
           <a class="${resourceChildClass('pod')}" href="/dashboard/resources?kind=pod">Pods</a>
-          <a class="${resourceChildClass('deployment')}" href="/dashboard/resources?kind=deployment">Deployments</a>
           <a class="${resourceChildClass('docker')}" href="/dashboard/resources?kind=docker">Docker</a>
         </div>
       </details>
@@ -3348,6 +3308,59 @@ function askAgentWidgetScript(): string {
     if (!t) return;
     ev.preventDefault();
     openAsk(t.getAttribute('data-incident-id'));
+  });
+  document.addEventListener('click', function(ev){
+    var t = ev.target && ev.target.closest ? ev.target.closest('.js-ask-pod') : null;
+    if (!t) return;
+    ev.preventDefault();
+    var q = new URLSearchParams({
+      agentId: t.getAttribute('data-agent-id') || '',
+      namespace: t.getAttribute('data-namespace') || '',
+      name: t.getAttribute('data-pod') || ''
+    });
+    t.disabled = true;
+    fetch('/dashboard/resources/ask-pod?' + q.toString(), { cache: 'no-store' })
+      .then(function(res){ return res.json(); })
+      .then(function(data){
+        t.disabled = false;
+        if (!data.ok || !data.incidentId) {
+          add('sys', esc(data.error || 'Could not open Pulse for this pod.'));
+          widget.hidden = false;
+          return;
+        }
+        openAsk(data.incidentId);
+      })
+      .catch(function(){
+        t.disabled = false;
+      });
+  });
+  document.addEventListener('click', function(ev){
+    var t = ev.target && ev.target.closest ? ev.target.closest('.js-ask-container') : null;
+    if (!t) return;
+    ev.preventDefault();
+    var q = new URLSearchParams({
+      agentId: t.getAttribute('data-agent-id') || '',
+      name: t.getAttribute('data-name') || '',
+      host: t.getAttribute('data-host') || '',
+      service: t.getAttribute('data-service') || '',
+      image: t.getAttribute('data-image') || '',
+      status: t.getAttribute('data-status') || ''
+    });
+    t.disabled = true;
+    fetch('/dashboard/resources/ask-container?' + q.toString(), { cache: 'no-store' })
+      .then(function(res){ return res.json(); })
+      .then(function(data){
+        t.disabled = false;
+        if (!data.ok || !data.incidentId) {
+          add('sys', esc(data.error || 'Could not open Pulse for this container.'));
+          widget.hidden = false;
+          return;
+        }
+        openAsk(data.incidentId);
+      })
+      .catch(function(){
+        t.disabled = false;
+      });
   });
   composer.addEventListener('submit', function(ev){
     ev.preventDefault();
